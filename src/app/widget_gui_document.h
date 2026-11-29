@@ -81,6 +81,8 @@ private:
     ButtonFlat* m_btnMeasure = nullptr;
     ButtonFlat* m_btnVisibility = nullptr;
     ScopedSignalConnection m_loadingConnection;
+    ScopedSignalConnection m_modelPublishedConnection;
+    ScopedSignalConnection m_frameRenderedConnection;
 };
 
 } // namespace Mayo

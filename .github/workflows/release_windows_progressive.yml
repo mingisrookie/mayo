@@ -12,7 +12,7 @@ on:
       release_tag:
         description: 'New progressive-loading release tag, or an unfinished draft'
         required: false
-        default: v0.11.0-progressive.4
+        default: v0.11.0-progressive.5
         type: string
       publish:
         description: 'Publish the verified Windows package as Latest in our fork'
@@ -73,7 +73,7 @@ jobs:
           }
           $isTagPush = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF.StartsWith('refs/tags/')
           $tag = if ($isTagPush) { $env:GITHUB_REF_NAME } else { $env:REQUESTED_TAG }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.11.0-progressive.4' }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.11.0-progressive.5' }
           if ($tag -notmatch '^v\d+\.\d+\.\d+-progressive\.\d+$') { throw 'Invalid progressive-loading release tag.' }
           $sha = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve source revision.' }
@@ -91,11 +91,13 @@ jobs:
           "release_tag=$tag" >> $env:GITHUB_OUTPUT
           "release_commit=$sha" >> $env:GITHUB_OUTPUT
           "publish=$($publish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-          $tokens = $null
-          $parseErrors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Join-Path $PWD 'scripts/package-windows-progressive.ps1'), [ref]$tokens, [ref]$parseErrors) | Out-Null
-          if ($parseErrors.Count -ne 0) { throw ($parseErrors | Out-String) }
+          foreach ($script in @('package-windows-progressive.ps1', 'measure-windows-interaction.ps1')) {
+            $tokens = $null
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Join-Path $PWD "scripts/$script"), [ref]$tokens, [ref]$parseErrors) | Out-Null
+            if ($parseErrors.Count -ne 0) { throw ($parseErrors | Out-String) }
+          }
 
       - name: Install Qt 5.15.2 for MSVC x64
         uses: jurplel/install-qt-action@a9c63c7c123f3069cff414e7e482d95dfa9d8125 # v4.4.1
@@ -322,6 +324,9 @@ jobs:
             }
           }
           if (!$smoke.isolated_runtime -or $smoke.mesa_bundled) { throw 'Package smoke test did not pass.' }
+          if ($regression.ctest_passed -lt 8 -or 'test-view-navigation' -notin $regression.ctest_names) {
+            throw 'The real Qt navigation and model-tree interaction regression did not pass.'
+          }
           foreach ($mode in @('cold', 'warm', 'serial', 'empty_root_cold')) {
             $report = $gui.$mode
             if ($report.status -ne 'complete' -or !$report.progressive -or $report.exact_instances -ne 512 `
@@ -476,6 +481,7 @@ jobs:
           $notes = @"
           ## Windows 渐进加载版
 
+          本版补充导航立方体、3D 点选与模型树定位/高亮、加载期间工具启用状态的修复；新增真实 Qt 输入与 QTreeWidget 回归测试。保留首次逐件显示、完整模型就绪优化和空顶层产品修复。
           本版针对 progressive.3 完整模型就绪变慢的问题，优化最终网格与展示流程，保留首次打开时逐件出现的效果。
           同时修复 STEP 中一个独立、没有几何的顶层产品使整个装配失去逐件预览的问题：没有几何表示且不参与装配关系的空产品不再阻止其余几何产品提前显示；完整导入仍由原 STEPCAF 流程处理。
           加载期间立即写出诊断：若遇到尚不能安全提前显示的结构，记录 [STEP preview fallback] 和原因；涉及具体实体时记录实际 STEP #实体编号，整体条件则明确标记。忽略独立空顶层产品时记录 [STEP preview skipped empty root] 和产品编号。指定 --loading-report 时，诊断路径是在报告路径后追加 .events.jsonl；普通启动时则在应用数据目录的 loading-reports 中，按 UTC 时间、进程号和文档号生成每次加载独立的诊断文件，避免并发打开时覆盖。最终报告的 diagnostic_log 字段指向实际文件。诊断逐条刷新，不必等完整加载报告生成。
@@ -493,7 +499,7 @@ jobs:
           源码提交：$env:RELEASE_COMMIT
           构建与测试：https://github.com/$env:GH_REPO/actions/runs/$env:GITHUB_RUN_ID
 
-          自动验证：全部 $($regression.ctest_passed) 个 CTest、实际 GUI 冷/热缓存加载 512 实例装配、关闭渐进加载的对照、三种无限面 STEP 的显示模式截图与包围盒、显示前后 BREP 一致性，以及独立便携目录中的 STEP→BREP smoke test。
+          自动验证：全部 $($regression.ctest_passed) 个 CTest（包含 test-view-navigation 的真实 Qt 输入/模型树交互）、实际 GUI 冷/热缓存加载 512 实例装配、关闭渐进加载的对照、三种无限面 STEP 的显示模式截图与包围盒、显示前后 BREP 一致性，以及独立便携目录中的 STEP→BREP smoke test。导航回归的原生 OCCT 截图与实际模型树选中截图保留在 verification/view-navigation/。
           首次打开的发布门槛同时要求：未命中预览缓存、实际首帧时间早于几何转换完成时间、首帧时完成转换的零件数少于总数；最终完成 512 个实例。再次打开检查缓存命中与实际预览首帧。
           另用 nested-512-empty-root.step 验证上述空顶层产品场景：2 个 STEP 根（1 个几何装配、1 个独立空产品），64 种几何零件、512 实例；独立空缓存运行同样必须通过首次转换期间可见、完整实例、默认并发和阶段顺序门槛，证据为 progressive-gui/empty-root-cold.json。
           同一模型还在独立空缓存中以 MAYO_PREVIEW_WORKERS=0 执行同步预览对照，检查相同的首帧与最终实例条件。默认配置超过 1 个工作线程时，必须观测到真实网格计算重叠，且在途工作数量不超过预设上限。
@@ -501,6 +507,9 @@ jobs:
           同次运行还检查宽松的调度回退上限：渐进就绪时间不超过 max(旧路径的 4 倍, 旧路径 + 1500 ms)。此检查拦截额外调度等待，不保证所有工业模型加载更快；各阶段计时见 progressive-gui/timing-summary.json。
           本版额外设置相对 progressive.3 的发布硬门槛：5 次完整就绪时间中位数至少降低 10%，首帧中位数不超过 max(前版的 1.25 倍, 前版 + 50 ms)。对照包使用固定 SHA256 校验；每次使用独立空预览缓存，全部比较运行也须通过首次几何转换期间可见与最终 512 实例验证。原始报告及中位数见 progressive-gui/previous-release-comparison/。
           verification.zip 保留测试证据。Mesa 仅用于 CI 图形测试，便携包使用本机显卡驱动；可选 Assimp 插件未启用。
+
+          包内 Measure-Mayo.ps1 用于在本机对自己的真实模型采样：LoadOnly 可让两版对同一模型交替执行空预览缓存加载，记录首帧、完整就绪、CPU和内存；Interactive 保留窗口供用户真实旋转、缩放、点击零件，记录应用输入到 OCCT redraw、树逻辑同步和 Qt paint处理的延迟。显示模式、显示器和窗口大小由操作者保持相同；文件与日志只保存在本机，不上传模型。
+          旧版本没有交互trace时明确标记不可用，不用 0ms或合成装配结果代替真实模型实测，也不凭新版单侧采样宣称交互提速比例。操作步骤及指标边界见 TESTING-zh-CN.txt。
 
           这是 mingisrookie/mayo 分支的可下载验证版本，并标记为该仓库的 Latest。工业大装配的实际加载速度和本机交互表现请按包内步骤验证。
           "@

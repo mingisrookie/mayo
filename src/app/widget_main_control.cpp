@@ -388,6 +388,15 @@ void WidgetMainControl::onApplicationItemSelectionChanged()
     gsl::span<const ApplicationItem> spanAppItem = m_guiApp->selectionModel()->selectedItems();
     if (spanAppItem.size() == 1) {
         const ApplicationItem& appItem = spanAppItem.front();
+        // Published tree rows are selectable while final graphics are still
+        // being mapped. Their owning view can be activated without inspecting
+        // or editing document properties before loading is fully complete.
+        auto app = m_guiApp->application();
+        if (AppModule::get()->properties()->linkWithDocumentSelector) {
+            const int index = app->findIndexOfDocument(appItem.document());
+            if (index != -1)
+                this->setCurrentDocumentIndex(index);
+        }
         if (appItem.document()->isLoading()) {
             emit this->updateGlobalControlsActivationRequired();
             return;
@@ -404,12 +413,6 @@ void WidgetMainControl::onApplicationItemSelectionChanged()
             this->editDocumentTreeNode(appItem.documentTreeNode());
         }
 
-        auto app = m_guiApp->application();
-        if (AppModule::get()->properties()->linkWithDocumentSelector) {
-            const int index = app->findIndexOfDocument(appItem.document());
-            if (index != -1)
-                this->setCurrentDocumentIndex(index);
-        }
     }
 
     emit this->updateGlobalControlsActivationRequired();

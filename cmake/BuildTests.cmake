@@ -168,3 +168,46 @@ mayo_add_test(
         Qt${QT_VERSION_MAJOR}::Core
         Qt${QT_VERSION_MAJOR}::Gui
 )
+
+# Actual Qt input, OCCT view-cube picking/animation, and model-tree interaction.
+# Keep this separate from the app-less core graphics suite. It uses the real
+# controller and tree widgets, without building a second complete application.
+if(Mayo_BuildApp)
+    mayo_add_test(
+        view-navigation
+        SOURCES
+            ${PROJECT_SOURCE_DIR}/tests/test_view_navigation.h
+            ${PROJECT_SOURCE_DIR}/tests/test_view_navigation.cpp
+            ${PROJECT_SOURCE_DIR}/tests/test_widget_tree_selection.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/widget_occ_view_controller.h
+            ${PROJECT_SOURCE_DIR}/src/app/widget_occ_view_controller.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/interaction_trace.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/theme.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/qtgui_utils.cpp
+            ${PROJECT_SOURCE_DIR}/src/qtbackend/qt_animation_backend.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/app_module.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/app_module_properties.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/app_ui_state.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/document_files_watcher.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/recent_files.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/qstring_utils.cpp
+            ${PROJECT_SOURCE_DIR}/src/qtcommon/qtcore_utils.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/item_view_buttons.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/proxy_styled_item_delegate.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/widget_model_tree.h
+            ${PROJECT_SOURCE_DIR}/src/app/widget_model_tree.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/widget_model_tree.ui
+            ${PROJECT_SOURCE_DIR}/src/app/widget_model_tree_builder.cpp
+            ${PROJECT_SOURCE_DIR}/src/app/widget_model_tree_builder_xde.cpp
+        LIBRARIES
+            MayoCoreLib
+            Qt${QT_VERSION_MAJOR}::Core
+            Qt${QT_VERSION_MAJOR}::Gui
+            Qt${QT_VERSION_MAJOR}::Widgets
+    )
+    target_include_directories(test-view-navigation PRIVATE ${PROJECT_SOURCE_DIR}/src/app)
+    set_target_properties(test-view-navigation PROPERTIES AUTOUIC ON)
+    if(QT_VERSION_MAJOR EQUAL 6)
+        target_link_libraries(test-view-navigation PRIVATE Qt6::OpenGLWidgets)
+    endif()
+endif()

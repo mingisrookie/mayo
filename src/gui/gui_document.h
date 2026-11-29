@@ -14,6 +14,7 @@
 #include "v3d_view_camera_animation.h"
 
 #include <Aspect_TypeOfTriedronPosition.hxx>
+#include <Aspect_VKey.hxx>
 #include <Bnd_Box.hxx>
 #include <V3d_View.hxx>
 #include <functional>
@@ -69,6 +70,12 @@ public:
     // document must not publish entity nodes until its worker has finished modifying the shapes.
     void beginProgressiveLoading();
     bool isProgressiveLoading() const;
+    // True only after the importer has handed source-document ownership back
+    // to the UI. This can precede completion of budgeted presentation mapping.
+    bool isModelPublished() const;
+    // Call at the source-document handoff, before publishing entity nodes.
+    // Both progressive and regular imports use this ownership boundary.
+    void notifyModelPublished();
     void addMeshPreview(std::shared_ptr<const MeshPreview> preview);
     // Once final bounds become available, refit only if the user has not changed
     // the camera since the first partial-product fit.
@@ -80,8 +87,8 @@ public:
     // Final mapping/cleanup batches share one completion refresh, rather than repainting the
     // overlapping temporary and exact presentations. Direct navigation redraws stay enabled.
     void flushProgressiveUpdates(bool force = false);
-    // Call after the source document's entity nodes have been published. Cleanup and selection
-    // activation remain budgeted work for processPendingMappings().
+    // Call after the source document's entity nodes have been published. Final
+    // objects become selectable as they are mapped; cleanup remains budgeted.
     void endProgressiveLoading();
     void cancelProgressiveLoading();
     size_t previewDisplayedCount() const;
@@ -110,8 +117,16 @@ public:
     // Sets selected status of a tree node(doesn't affect Application's selection model)
     void setNodeSelected(TreeNodeId nodeId, bool on);
 
+    // Reconcile a subtree with the application selection, including selected
+    // ancestors. Repeated calls never toggle an already selected occurrence.
+    void synchronizeNodeSelection(TreeNodeId nodeId);
+
     // Executes action associated to a 3D sensitive item
     bool processAction(const GraphicsOwnerPtr& gfxOwner);
+    // Shared click route for the real view widget and interaction regressions.
+    // View-cube actions remain available before the source model is published.
+    bool processViewMouseClick(Aspect_VKeyMouse button);
+    void notifyUserCameraChange();
 
     // -- Display mode
     int activeDisplayMode(const GraphicsObjectDriverPtr& driver) const;
@@ -180,6 +195,7 @@ public:
     mutable Signal<ViewTrihedronMode> signalViewTrihedronModeChanged;
     mutable Signal<Aspect_TypeOfTriedronPosition> signalViewTrihedronCornerChanged;
     mutable Signal<bool> signalOriginTrihedronVisibilityToggled;
+    mutable Signal<> signalModelPublished;
 
     // -- Implementation
 private:
@@ -214,6 +230,7 @@ private:
 
     void updateProgressiveView();
     void recomputeGraphicsBoundingBox();
+    bool isNodeSelectedByApplication(TreeNodeId nodeId) const;
 
     void applyExplodingFactor(const GraphicsEntity& entity, double t);
 
@@ -244,6 +261,7 @@ private:
 
     struct ProgressiveLoadingData;
     std::unique_ptr<ProgressiveLoadingData> m_progressive;
+    bool m_sourcePublished = false;
 };
 
 } // namespace Mayo

@@ -20,18 +20,20 @@ struct GuiApplication::Private {
             gsl::span<const ApplicationItem> selected, gsl::span<const ApplicationItem> deselected)
     {
         std::unordered_set<GuiDocument*> setGuiDocDirty;
-        auto fnToggleItemSelected = [&](const ApplicationItem& item) {
+        auto synchronizeItem = [&](const ApplicationItem& item) {
+            if (!item.isDocumentTreeNode())
+                return;
             GuiDocument* guiDoc = m_backPtr->findGuiDocument(item.document());
-            if (guiDoc) {
-                guiDoc->toggleNodeSelected(item.documentTreeNode().id());
+            if (guiDoc && guiDoc->isModelPublished()) {
+                guiDoc->synchronizeNodeSelection(item.documentTreeNode().id());
                 setGuiDocDirty.insert(guiDoc);
             }
         };
         for (const ApplicationItem& item : selected)
-            fnToggleItemSelected(item);
+            synchronizeItem(item);
 
         for (const ApplicationItem& item : deselected)
-            fnToggleItemSelected(item);
+            synchronizeItem(item);
 
         for (GuiDocument* guiDoc : setGuiDocDirty)
             guiDoc->graphicsScene()->redraw();

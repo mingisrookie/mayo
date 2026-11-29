@@ -48,6 +48,14 @@ public:
     bool hasPendingPopulation(Document::Identifier docId) const;
     bool hasPopulationFailed(Document::Identifier docId) const;
 
+    struct SelectionSyncStatistics {
+        std::size_t events = 0;
+        std::size_t matchedItems = 0;
+        double lastMs = 0.;
+        double maxMs = 0.;
+    };
+    const SelectionSyncStatistics& selectionSyncStatistics() const { return m_selectionSyncStats; }
+
     // For builders
     static void addPrototypeBuilder(BuilderPtr builder);
 
@@ -66,6 +74,10 @@ private:
     void onDocumentEntityAboutToBeDestroyed(const DocumentPtr& doc, TreeNodeId entityId);
     void updateLoadingState();
     void processPendingPopulation();
+    void indexTreeItem(QTreeWidgetItem* item);
+    void indexTreeBranch(QTreeWidgetItem* item);
+    void unindexTreeBranch(QTreeWidgetItem* item);
+    bool canInteractWithDocument(const DocumentPtr& doc) const;
 
     void onTreeWidgetDocumentSelectionChanged(
         const QItemSelection& selected, const QItemSelection& deselected
@@ -107,6 +119,10 @@ private:
     QTimer* m_populationTimer = nullptr;
     std::deque<PendingPopulation> m_pendingPopulation;
     std::unordered_map<Document::Identifier, std::string> m_populationErrors;
+    std::unordered_map<Document::Identifier, QTreeWidgetItem*> m_documentItems;
+    std::unordered_map<Document::Identifier, std::unordered_map<TreeNodeId, QTreeWidgetItem*>> m_nodeItems;
+    std::vector<ScopedSignalConnection> m_connections;
+    SelectionSyncStatistics m_selectionSyncStats;
 };
 
 } // namespace Mayo

@@ -160,12 +160,12 @@ std::function<bool()> WidgetModelTreeBuilder_Xde::createTreeItemSteps(
                 itemId = parentId;
             }
             item->setText(0, text);
-            WidgetModelTree::setDocumentTreeNode(item, { state->doc, itemId });
             const QIcon icon = Module::shapeIcon(label);
             if (!icon.isNull())
                 item->setIcon(0, icon);
             item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
             item->setCheckState(0, Qt::Checked);
+            WidgetModelTree::setDocumentTreeNode(item, { state->doc, itemId });
             state->items[id] = item;
         }
         else {
@@ -267,13 +267,13 @@ QTreeWidgetItem* WidgetModelTreeBuilder_Xde::buildXdeTree(
                 }
 
                 guiNode->setText(0, guiNodeText);
-                WidgetModelTree::setDocumentTreeNode(guiNode, DocumentTreeNode(doc, guiNodeId));
                 const QIcon icon = Module::shapeIcon(nodeLabel);
                 if (!icon.isNull())
                     guiNode->setIcon(0, icon);
 
                 guiNode->setFlags(guiNode->flags() | Qt::ItemIsUserCheckable);
                 guiNode->setCheckState(0, Qt::Checked);
+                WidgetModelTree::setDocumentTreeNode(guiNode, DocumentTreeNode(doc, guiNodeId));
                 mapNodeIdToTreeItem[itNodeId] = guiNode;
             }
         }

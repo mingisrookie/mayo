@@ -200,6 +200,11 @@ void GraphicsScene::recomputeObjectPresentation(const GraphicsObjectPtr& object)
 
 void GraphicsScene::activateObjectSelection(const GraphicsObjectPtr& object, int mode)
 {
+    // Display(..., -1) intentionally omits registration in SelectMgr. Activate
+    // alone only changes the context's mode list for such objects and leaves
+    // them without sensitive entities. Load is idempotent and is also what
+    // OCCT's context-wide Activate() does before activating a displayed item.
+    d->m_aisContext->Load(object, -1);
     d->m_aisContext->Activate(object, mode);
 }
 

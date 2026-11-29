@@ -24,8 +24,10 @@ blank geometry-conversion stage.
    styled cache snapshots copy those existing final meshes without remeshing
    each product.
 4. Publish the finished document on the UI thread, replace temporary presentations
-   with the exact model, finish the model tree, and enable selection/measurement
-   and export. Cache entries contain the final styled meshes, not the temporary
+   with the exact model, and finish the model tree. Published occurrences become
+   selectable while remaining presentations are populated; measurement and
+   export become available after loading completes. Cache entries contain the
+   final styled meshes, not the temporary
    coarse meshes. Final mapping and optional cache serialization overlap, and
    the final mapping batches share one completion refresh.
 
@@ -51,6 +53,34 @@ coalesced redraws. Rotation and zoom remain available throughout loading.
 The camera initially fits available geometry. When final model bounds arrive it
 may refit once, provided the user has not navigated away from the initial camera.
 User camera changes are preserved.
+
+## View navigation and model-tree selection
+
+Starting with progressive.5, view clicks dispatch camera actions before checking
+whether the source model is available for selection. TOP and FRONT therefore
+work while the STEP reader owns the document. A user camera-change flag is set
+when a cube/named-view animation starts, on a navigation drag, on wheel zoom,
+and on Fit All. Later model bounds cannot overwrite an already displayed view
+chosen by the user. Choosing TOP or FRONT before any geometry exists preserves
+that orientation while allowing the first visible geometry to fit on screen.
+
+Tree interaction has three distinct stages:
+
+| Stage | Available interaction |
+| --- | --- |
+| STEP conversion and detached preview | Rotate, zoom and use the view cube. The importing document has no published XDE occurrence hierarchy yet; its document row explains this, and temporary CAD previews are not selectable. Other completed documents in the same tree remain usable. |
+| Source document published; final presentations/tree still populating | Published tree occurrences can be selected or hidden. Mapped final graphics select their exact occurrence in the tree. A tree selection made before that occurrence is mapped is applied when mapping reaches it. |
+| Loading complete | Full bidirectional instance selection, measurement and export. |
+
+The tree index is keyed by document and occurrence node, not by the shared
+product definition. Picking one placement of a repeated part reveals its
+ancestors, makes that occurrence current, scrolls to it and selects it. A tree
+selection reconciles the graphics selection to the application selection set;
+it does not toggle every related object. Parent/child overlap and repeated
+notifications therefore cannot accidentally deselect an intended occurrence.
+Changing a 3D selection publishes one added/removed diff, avoiding transient
+double selection and repeated tree/property synchronization. These changes do
+not expose source labels while the importer may still modify them.
 
 ## CPU concurrency
 
@@ -262,3 +292,105 @@ $env:MAYO_PREVIEW_CACHE = '0'
 The environment variable is optional for ordinary use; the new geometry path
 is enabled by the existing progressive-loading setting. `MAYO_PROGRESSIVE_LOADING=0`
 selects the legacy import/display path for comparison.
+
+## Measuring a private model on the user's Windows machine
+
+The portable package includes `Measure-Mayo.ps1`, built from
+`scripts/measure-windows-interaction.ps1`. It runs on Windows PowerShell 5.1 or
+PowerShell 7 and reads the original model in place. Results and separate preview
+caches remain in a new local `Documents/MayoMeasurements/<timestamp>-<pid>`
+directory, or the new directory supplied with `-OutputDirectory`. The script
+contains no upload or network operation and does not copy the source STEP.
+
+Use `LoadOnly` for an end-to-end loading comparison without user input:
+
+```powershell
+.\Measure-Mayo.ps1 -ModelPath 'D:\models\assembly.step' -Mode LoadOnly -Runs 3 `
+    -BaselinePath 'D:\mayo-previous\mayo.exe' -DisplayMode 'Shaded with edges'
+```
+
+`-MayoPath` optionally selects the current executable; by default it is the
+`mayo.exe` next to the packaged script. `-BaselinePath` accepts an executable or
+its directory. `-Runs` defaults to one and accepts one through ten. When two
+versions are supplied, their order reverses on alternate rounds. Every process
+receives a fresh preview-cache directory, the normal progressive-loading setting
+and automatic preview workers. Operating-system file caches are not cleared.
+Keep both windows on the same monitor, at the same size, using the same display
+and navigation settings. `-DisplayMode` records the operator's chosen setting;
+it does not silently change or programmatically verify the application's mode.
+
+The helper retains raw loading reports, logs, executable hashes/build metadata,
+CPU/GPU information and a source-size/last-write-time check. It computes loading
+medians only from successfully completed runs. A ready-time percentage is
+provided only in `LoadOnly` mode when both versions have valid samples and the
+source size/timestamp did not change. A single run is an observation, not a
+statistically stable performance estimate.
+
+Use a separate interactive run to observe the actual user's input:
+
+```powershell
+.\Measure-Mayo.ps1 -ModelPath 'D:\models\assembly.step' -Mode Interactive `
+    -DisplayMode 'Shaded with edges'
+```
+
+Rotate and zoom while previews are loading, including navigation-cube actions.
+After the script announces complete-model readiness, repeat rotation/zoom and
+click at least ten different visible parts, checking tree positioning and
+highlighting. Close Mayo to finish the sample. The per-run
+`interaction-summary.csv` reports counts, median, nearest-rank p95 and maximum
+latency by loading/ready phase, action and endpoint. Small sample counts remain
+visible. Loading times observed during this manual work are not presented as a
+controlled loading comparison.
+
+### Optional interaction trace and timing boundaries
+
+`MAYO_INTERACTION_TRACE_FILE=<local JSONL path>` enables the instrumentation
+before process startup; the interactive script sets it for its child process.
+Without the variable, normal input handling does not write traces, schedule
+trace timers or install trace paint filters. The feature is also usable directly
+on other supported platforms for local investigation.
+
+Each real Qt input dispatch receives a sequence number, document ID,
+loading/ready phase, action and viewport dimensions/device-pixel ratio. An RAII
+scope keeps synchronous view-selection and tree callbacks associated with that
+specific input. The trace distinguishes:
+
+- `input_handled`: the Qt input handler has returned.
+- `frame_rendered`: OCCT has completed the next redraw for that viewport.
+- `tree_synchronized`: the target row was located and tree selection/scroll state
+  was updated logically.
+- `tree_paint_processed`: a queued callback after the tree viewport's actual Qt
+  Paint handler; the pre-paint event-filter entry is not used as completion.
+- `tree_paint_not_required`: the target already had the required visual state;
+  no new paint completion is invented.
+
+These clocks begin at application input dispatch. They exclude operating-system
+input delivery and physical monitor presentation; OCCT redraw completion is not
+a GPU/display fence. The tree paint callback can include intervening event-loop
+work. Those boundaries are recorded in the trace header and must be retained in
+any reported latency claims.
+
+Tracing adds file-write and event-recording work. The `LoadOnly` helper leaves
+interaction tracing disabled; interactive measurements describe the instrumented
+run and should be compared only against an equivalently instrumented baseline.
+
+Only explicit rotation, zoom, window zoom, pan and cube-rotation actions enter
+the script's frame-latency summaries. Generic navigation events and generic
+view-click frames are excluded, because a click that produces no redraw could
+otherwise be paired with a later unrelated frame. Selection-to-tree summaries
+require `matched == true`; misses and absent callbacks do not become zero-ms
+successes. Trace retention is bounded to 2,048 inputs, and an unobserved frame
+evicted at that bound is marked explicitly.
+The helper separately counts unmatched tree events and lists `endpoint_coverage`
+for loading rotation/zoom, ready rotation and matched click-to-tree endpoints.
+Missing endpoints remain `not-measured`, even when other actions have samples.
+In particular, a row which is still being populated can produce an unmatched
+click event; its later asynchronous appearance is not mislabeled as a measured
+click-to-tree completion.
+
+Previous releases such as progressive.3 do not provide this interaction trace.
+Their missing measurements are labeled unavailable. The helper never infers an
+interaction improvement percentage from a new-version-only trace or substitutes
+the public 512-instance fixture for measurements of the private industrial
+model. Comparing interactive results requires both versions to expose the same
+endpoint and the operator to reproduce the same actions and display conditions.

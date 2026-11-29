@@ -9,7 +9,7 @@ namespace Mayo {
 
 namespace {
 
-static bool hasApplicationItem(gsl::span<ApplicationItem> vec, const ApplicationItem& item)
+static bool hasApplicationItem(gsl::span<const ApplicationItem> vec, const ApplicationItem& item)
 {
     auto itFound = std::find(vec.begin(), vec.end(), item);
     return itFound != vec.end();
@@ -89,6 +89,32 @@ void ApplicationItemSelectionModel::clear()
         m_vecSelectedItem.clear();
         this->signalChanged.send({}, vecDeselectedItem);
     }
+}
+
+void ApplicationItemSelectionModel::replace(gsl::span<const ApplicationItem> vecItem)
+{
+    // Build the new state before touching the current vector: callers may pass
+    // selectedItems() itself, and slots must observe the complete replacement.
+    std::vector<ApplicationItem> replacement;
+    std::vector<ApplicationItem> added;
+    std::vector<ApplicationItem> removed;
+    replacement.reserve(vecItem.size());
+    for (const ApplicationItem& item : vecItem) {
+        if (!hasApplicationItem(replacement, item)) {
+            replacement.push_back(item);
+            if (!hasApplicationItem(m_vecSelectedItem, item))
+                added.push_back(item);
+        }
+    }
+    for (const ApplicationItem& item : m_vecSelectedItem) {
+        if (!hasApplicationItem(replacement, item))
+            removed.push_back(item);
+    }
+    if (added.empty() && removed.empty())
+        return;
+
+    m_vecSelectedItem = std::move(replacement);
+    this->signalChanged.send(added, removed);
 }
 
 } // namespace Mayo

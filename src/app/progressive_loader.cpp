@@ -815,6 +815,10 @@ private:
             const auto publishStart = Clock::now();
             m_exactPublicationAt = elapsedMs(m_session->start);
             m_exactPublicationStarted = true;
+            // The worker has released the source document in both progressive
+            // and ordinary loading. Mapping can now read labels and fit bounds
+            // even while the loading task finishes detached cache I/O.
+            m_guiDoc->notifyModelPublished();
             m_document->addEntityTreeNodeSequence(m_session->entities);
             m_treePublishMs += elapsedMs(publishStart);
             m_exactPublished = true;

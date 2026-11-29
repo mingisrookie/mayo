@@ -165,7 +165,9 @@ struct GuiDocument::ProgressiveLoadingData {
 
     bool active = true;
     bool finishing = false;
+    bool userCameraChanged = false;
     bool cameraFitted = false;
+    bool everCameraFitted = false;
     OccHandle<Graphic3d_Camera> fittedCamera;
     bool updatesPending = false;
     bool updateRequested = false;
@@ -175,9 +177,7 @@ struct GuiDocument::ProgressiveLoadingData {
     std::deque<PreviewBatch> previews;
     std::deque<EntityMapping> mappings;
     std::vector<GraphicsObjectPtr> previewObjects;
-    std::vector<GraphicsObjectPtr> finalObjects;
     std::unordered_map<TDF_Label, GraphicsObjectPtr> products;
-    size_t nextSelectionObject = 0;
     size_t displayedPreviews = 0;
     size_t mappedFinalObjects = 0;
     size_t redrawCount = 0;
@@ -228,6 +228,10 @@ GuiDocument::GuiDocument(const DocumentPtr& doc, GuiApplication* guiApp)
     m_gfxScene.signalSelectionChanged.connectSlot(&GuiDocument::onGraphicsSelectionChanged, this);
     m_conns.add(doc->signalEntityAdded.connectSlot(&GuiDocument::onDocumentEntityAdded, this));
     m_conns.add(doc->signalEntityAboutToBeDestroyed.connectSlot(&GuiDocument::onDocumentEntityAboutToBeDestroyed, this));
+    m_conns.add(doc->signalLoadingChanged.connectSlot([this](bool loading) {
+        if (loading)
+            m_sourcePublished = false;
+    }));
 }
 
 Bnd_Box GuiDocument::graphicsBoundingBox(GraphicsBoundingBoxFlags flags) const
@@ -240,6 +244,8 @@ Bnd_Box GuiDocument::graphicsBoundingBox(GraphicsBoundingBoxFlags flags) const
     // detached preview bounds may be used during that phase (including explicit Fit All).
     if (this->isProgressiveLoading())
         BndUtils::add(&bndBox, m_progressive->previewBounds);
+    if (!this->isModelPublished())
+        return bndBox;
 
     auto fnIsVisibleTreeNode = [=](TreeNodeId nodeId) {
         return (flags & OnlyVisibleGraphics) == 0 || this->nodeVisibleState(nodeId) == CheckState::On;
@@ -287,11 +293,27 @@ void GuiDocument::beginProgressiveLoading()
 {
     this->cancelProgressiveLoading();
     m_progressive = std::make_unique<ProgressiveLoadingData>();
+    m_sourcePublished = false;
 }
 
 bool GuiDocument::isProgressiveLoading() const
 {
     return m_progressive && m_progressive->active;
+}
+
+bool GuiDocument::isModelPublished() const
+{
+    if (this->isProgressiveLoading())
+        return m_sourcePublished;
+    return !m_document->isLoading() || m_sourcePublished;
+}
+
+void GuiDocument::notifyModelPublished()
+{
+    if (!m_sourcePublished) {
+        m_sourcePublished = true;
+        this->signalModelPublished.send();
+    }
 }
 
 void GuiDocument::addMeshPreview(std::shared_ptr<const MeshPreview> preview)
@@ -311,6 +333,8 @@ void GuiDocument::setProgressiveViewBounds(const Bnd_Box& bounds, bool refitIfUn
         return;
 
     auto& loading = *m_progressive;
+    if (loading.userCameraChanged && loading.everCameraFitted)
+        return;
     if (loading.cameraFitted && refitIfUnchanged && loading.fittedCamera) {
         const auto camera = m_v3dView->Camera();
         const auto& fitted = loading.fittedCamera;
@@ -335,14 +359,14 @@ bool GuiDocument::hasPendingMappings() const
 
     const auto& loading = *m_progressive;
     return !loading.previews.empty() || !loading.mappings.empty()
-            || (loading.finishing && (!loading.previewObjects.empty()
-                || loading.nextSelectionObject < loading.finalObjects.size()));
+            || (loading.finishing && !loading.previewObjects.empty());
 }
 
 void GuiDocument::endProgressiveLoading()
 {
     if (this->isProgressiveLoading()) {
         m_progressive->finishing = true;
+        this->notifyModelPublished();
         if (!this->hasPendingMappings())
             m_progressive->active = false;
     }
@@ -363,7 +387,6 @@ void GuiDocument::cancelProgressiveLoading()
     m_progressive->previews.clear();
     m_progressive->mappings.clear();
     m_progressive->products.clear();
-    m_progressive->finalObjects.clear();
     m_progressive->previewBounds.SetVoid();
     for (const GraphicsObjectPtr& object : previewObjects) {
         try {
@@ -437,12 +460,13 @@ void GuiDocument::flushProgressiveUpdates(bool force)
 void GuiDocument::updateProgressiveView()
 {
     auto& loading = *m_progressive;
-    if (!loading.cameraFitted) {
+    if (!loading.cameraFitted && (!loading.userCameraChanged || !loading.everCameraFitted)) {
         const Bnd_Box& bounds = Internal::isFiniteBox(loading.viewBounds)
                 ? loading.viewBounds : m_gfxBoundingBox;
         if (Internal::isFiniteBox(bounds)) {
             GraphicsUtils::V3dView_fitAll(m_v3dView, bounds);
             loading.cameraFitted = true;
+            loading.everCameraFitted = true;
             loading.fittedCamera = new Graphic3d_Camera;
             loading.fittedCamera->Copy(m_v3dView->Camera());
         }
@@ -506,6 +530,8 @@ bool GuiDocument::processPendingMappings(double timeBudgetMs, size_t objectLimit
                 loading.previews.pop_front();
         }
         else if (!loading.mappings.empty()) {
+            if (!m_sourcePublished)
+                break;
             auto& mapping = loading.mappings.front();
             const TreeNodeId node = mapping.nextNode;
             const auto& tree = m_document->modelTree();
@@ -543,7 +569,12 @@ bool GuiDocument::processPendingMappings(double timeBudgetMs, size_t objectLimit
                     if (this->nodeVisibleState(node) == CheckState::Off)
                         m_gfxScene.setObjectVisible(object.ptr, false);
 
-                    loading.finalObjects.push_back(object.ptr);
+                    // Source ownership has already been handed back before
+                    // mappings are processed. Each exact occurrence becomes
+                    // selectable as soon as its presentation is available.
+                    m_gfxScene.activateObjectSelection(object.ptr, 0);
+                    m_gfxScene.setOwnerSelected(object.ptr->GlobalSelOwner(),
+                        this->isNodeSelectedByApplication(this->nodeFromGraphicsObject(object.ptr)));
                     ++loading.mappedFinalObjects;
                     ++objectCount;
                     changed = true;
@@ -566,12 +597,6 @@ bool GuiDocument::processPendingMappings(double timeBudgetMs, size_t objectLimit
             ++objectCount;
             changed = true;
         }
-        else if (loading.finishing && loading.nextSelectionObject < loading.finalObjects.size()) {
-            const auto& object = loading.finalObjects[loading.nextSelectionObject++];
-            if (object)
-                m_gfxScene.activateObjectSelection(object, 0);
-            ++objectCount;
-        }
         else {
             break;
         }
@@ -584,7 +609,6 @@ bool GuiDocument::processPendingMappings(double timeBudgetMs, size_t objectLimit
         loading.active = false;
         loading.previewBounds.SetVoid();
         loading.products.clear();
-        loading.finalObjects.clear();
         this->recomputeGraphicsBoundingBox();
         loading.updatesPending = true;
         this->flushProgressiveUpdates(true);
@@ -648,6 +672,15 @@ void GuiDocument::foreachGraphicsObject(
     if (!ptrItem)
         return;
 
+    // The unmerged tree also exposes a product row under each occurrence.
+    // Graphics are keyed by the occurrence, so selecting that leaf row must
+    // still select only its own placed instance.
+    if (docModelTree.nodeIsLeaf(nodeId)
+            && ptrItem->mapTreeNodeGfxObject.find(nodeId) == ptrItem->mapTreeNodeGfxObject.end()) {
+        const TreeNodeId parent = docModelTree.nodeParent(nodeId);
+        if (parent != 0 && XCaf::isShapeReference(docModelTree.nodeData(parent)))
+            nodeId = parent;
+    }
     traverseTree(nodeId, docModelTree, [&](TreeNodeId id) {
         GraphicsObjectPtr gfxObject = CppUtils::findValue(id, ptrItem->mapTreeNodeGfxObject);
         if (gfxObject)
@@ -680,6 +713,39 @@ void GuiDocument::setNodeSelected(TreeNodeId nodeId, bool on)
 {
     this->foreachGraphicsObject(nodeId, [=](GraphicsObjectPtr gfxObject) {
         m_gfxScene.setOwnerSelected(gfxObject->GlobalSelOwner(), on);
+    });
+}
+
+bool GuiDocument::isNodeSelectedByApplication(TreeNodeId nodeId) const
+{
+    if (!this->isModelPublished() || nodeId == 0)
+        return false;
+    const auto* selection = m_guiApp->selectionModel();
+    const auto& tree = m_document->modelTree();
+    for (const ApplicationItem& item : selection->selectedItems()) {
+        if (!item.isDocumentTreeNode() || item.document() != m_document)
+            continue;
+        TreeNodeId selectedNode = item.documentTreeNode().id();
+        if (tree.nodeIsLeaf(selectedNode)) {
+            const TreeNodeId parent = tree.nodeParent(selectedNode);
+            if (parent != 0 && XCaf::isShapeReference(tree.nodeData(parent)))
+                selectedNode = parent;
+        }
+        for (TreeNodeId ancestor = nodeId; ancestor != 0; ancestor = tree.nodeParent(ancestor)) {
+            if (ancestor == selectedNode)
+                return true;
+        }
+    }
+    return false;
+}
+
+void GuiDocument::synchronizeNodeSelection(TreeNodeId nodeId)
+{
+    if (!this->isModelPublished())
+        return;
+    this->foreachGraphicsObject(nodeId, [&](GraphicsObjectPtr object) {
+        m_gfxScene.setOwnerSelected(object->GlobalSelOwner(),
+            this->isNodeSelectedByApplication(this->nodeFromGraphicsObject(object)));
     });
 }
 
@@ -867,8 +933,39 @@ bool GuiDocument::processAction(const GraphicsOwnerPtr& gfxOwner)
     return false;
 }
 
+bool GuiDocument::processViewMouseClick(Aspect_VKeyMouse button)
+{
+    if (button != Aspect_VKeyMouse_LeftButton)
+        return false;
+    if (this->processAction(m_gfxScene.currentHighlightedOwner()))
+        return true;
+    if (!this->isModelPublished())
+        return false;
+    m_gfxScene.select();
+    return true;
+}
+
+void GuiDocument::notifyUserCameraChange()
+{
+    if (this->isProgressiveLoading())
+        m_progressive->userCameraChanged = true;
+}
+
 void GuiDocument::setViewCameraOrientation(V3d_TypeOfOrientation projection, ViewOrientationFlags flags)
 {
+    this->notifyUserCameraChange();
+    if (this->isProgressiveLoading() && !m_progressive->everCameraFitted) {
+        // Before the first geometry there is nothing to animate or fit. Keep
+        // the requested direction immediately; the first geometry still gets
+        // one fit, without a pending animation later overwriting its scale.
+        this->stopViewCameraAnimation();
+        const gp_Dir upStart = m_v3dView->Camera()->Up();
+        m_v3dView->SetProj(projection);
+        if (flags & ViewOrientationFlag_FindClosestUp)
+            m_v3dView->Camera()->SetUp(Internal::findClosestUpDirection(m_v3dView->Camera(), upStart));
+        m_gfxScene.redraw();
+        return;
+    }
     this->runViewCameraAnimation([=](OccHandle<V3d_View> view) {
         view->SetProj(projection);
         if (flags & ViewOrientationFlag_FindClosestUp) {
@@ -1028,17 +1125,6 @@ void GuiDocument::onDocumentEntityAboutToBeDestroyed(TreeNodeId entityTreeNodeId
         mappings.erase(std::remove_if(mappings.begin(), mappings.end(), [=](const auto& mapping) {
             return mapping.root == entityTreeNodeId;
         }), mappings.end());
-        // Drop references to already mapped objects before their AIS context registration is
-        // removed, so the completion pass cannot reactivate a destroyed entity.
-        if (const auto* entity = this->findGraphicsEntity(entityTreeNodeId)) {
-            auto& objects = m_progressive->finalObjects;
-            for (const auto& object : entity->vecObject) {
-                for (auto& pendingObject : objects) {
-                    if (pendingObject == object.ptr)
-                        pendingObject.Nullify();
-                }
-            }
-        }
     }
 
     this->unmapEntity(entityTreeNodeId);
@@ -1050,15 +1136,12 @@ void GuiDocument::onDocumentEntityAboutToBeDestroyed(TreeNodeId entityTreeNodeId
 
 void GuiDocument::onGraphicsSelectionChanged()
 {
+    if (!this->isModelPublished())
+        return;
     m_guiApp->connectApplicationItemSelectionChanged(false);
     auto _ = gsl::finally([=]{ m_guiApp->connectApplicationItemSelectionChanged(true); });
 
     ApplicationItemSelectionModel* appSelectionModel = m_guiApp->selectionModel();
-    if (m_gfxScene.selectedCount() == 0) {
-        appSelectionModel->clear();
-        return;
-    }
-
     std::vector<ApplicationItem> vecSelected;
     m_gfxScene.foreachSelectedOwner([&](const GraphicsOwnerPtr& gfxOwner) {
         auto gfxObject = GraphicsObjectPtr::DownCast(
@@ -1067,25 +1150,16 @@ void GuiDocument::onGraphicsSelectionChanged()
         const TreeNodeId nodeId = this->nodeFromGraphicsObject(gfxObject);
         if (nodeId != 0) {
             const ApplicationItem appItem({ m_document, nodeId });
-            vecSelected.push_back(std::move(appItem));
+            if (std::find(vecSelected.begin(), vecSelected.end(), appItem) == vecSelected.end())
+                vecSelected.push_back(appItem);
         }
     });
 
-    std::vector<ApplicationItem> vecRemoved;
     for (const ApplicationItem& appItem : appSelectionModel->selectedItems()) {
         if (appItem.document() != m_document)
-            continue;
-
-        auto it = std::find(vecSelected.cbegin(), vecSelected.cend(), appItem);
-        if (it == vecSelected.cend())
-            vecRemoved.push_back(appItem);
+            vecSelected.push_back(appItem);
     }
-
-    if (!vecSelected.empty())
-        appSelectionModel->add(vecSelected);
-
-    if (!vecRemoved.empty())
-        appSelectionModel->remove(vecRemoved);
+    appSelectionModel->replace(vecSelected);
 }
 
 void GuiDocument::mapLeafTreeNode(

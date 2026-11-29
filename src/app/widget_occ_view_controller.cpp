@@ -4,6 +4,7 @@
 ****************************************************************************/
 
 #include "widget_occ_view_controller.h"
+#include "interaction_trace.h"
 #include "widget_occ_view.h"
 #include "qtgui_utils.h"
 #include "theme.h"
@@ -112,7 +113,28 @@ bool WidgetOccViewController::eventFilter(QObject* watched, QEvent* event)
         return false;
     }
 
-    this->handleEvent(event);
+    const char* tracedAction = nullptr;
+    if (event->type() == QEvent::Wheel)
+        tracedAction = "zoom";
+    else if (event->type() == QEvent::MouseMove
+            && static_cast<const QMouseEvent*>(event)->buttons() != Qt::NoButton)
+        tracedAction = "navigation";
+    else if (event->type() == QEvent::MouseButtonRelease) {
+        if (this->isWindowZoomingStarted())
+            tracedAction = "zoom";
+        else if (!this->hasCurrentDynamicAction())
+            tracedAction = "view_click";
+    }
+
+    if (tracedAction) {
+        // Enclose actual Qt input processing, so synchronous selection/tree
+        // callbacks and an eventual real rendered frame share the same token.
+        InteractionTrace::InputScope trace(tracedAction, m_occView->widget());
+        this->handleEvent(event);
+    }
+    else {
+        this->handleEvent(event);
+    }
     return false;
 }
 
@@ -245,16 +267,25 @@ void WidgetOccViewController::handleMouseMove(const QMouseEvent* event)
     const Position currPos = toPosition(m_occView->widget()->mapFromGlobal(QtGuiUtils::globalPosition(event)));
     const Position prevPos = m_prevPos;
     m_prevPos = currPos;
-    if (m_actionMatcher->matchRotation())
+    if (m_actionMatcher->matchRotation()) {
+        InteractionTrace::setCurrentAction("rotate");
         this->rotation(currPos);
-    else if (m_actionMatcher->matchPan())
+    }
+    else if (m_actionMatcher->matchPan()) {
+        InteractionTrace::setCurrentAction("pan");
         this->pan(prevPos, currPos);
-    else if (m_actionMatcher->matchZoom())
+    }
+    else if (m_actionMatcher->matchZoom()) {
+        InteractionTrace::setCurrentAction("zoom");
         this->zoom(prevPos, currPos);
-    else if (m_actionMatcher->matchWindowZoom())
+    }
+    else if (m_actionMatcher->matchWindowZoom()) {
+        InteractionTrace::setCurrentAction("zoom_window");
         this->windowZoomRubberBand(currPos);
-    else
+    }
+    else {
         this->signalMouseMoved.send(currPos.x, currPos.y);
+    }
 }
 
 void WidgetOccViewController::handleMouseButtonRelease(const QMouseEvent* event)

@@ -387,7 +387,7 @@ $sampleDirectory = Join-Path $build 'tests/outputs/infinite-faces'
 $progressiveSampleDirectory = Join-Path $build 'tests/outputs/progressive'
 $kinds = @('cylinder', 'plane', 'cone')
 $requiredTests = @('test-app', 'test-base', 'test-graphics', 'test-infinite-face-step-roundtrip',
-    'test-progressive-step-fixture', 'test-io', 'test-measure')
+    'test-progressive-step-fixture', 'test-io', 'test-measure', 'test-view-navigation')
 $commit = (git -C $source rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the build revision.' }
 
@@ -438,6 +438,12 @@ if ($Phase -eq 'Test') {
         $overlaid | ConvertTo-Json | Set-Content (Join-Path $evidence 'ci-only-mesa-files.json') -Encoding utf8
         Invoke-Logged ctest @('--test-dir', $build, '-C', 'Release', '--output-on-failure', '--timeout', '180',
             '--output-junit', (Join-Path $evidence 'ctest.xml')) (Join-Path $evidence 'ctest.log')
+        foreach ($capture in @('loading-top.png', 'loading-front.png', 'model-tree-selection.png')) {
+            $capturePath = Join-Path $build "tests/outputs/view-navigation/$capture"
+            if (!(Test-Path $capturePath) -or (Get-Item $capturePath).Length -eq 0) {
+                throw "The real Qt view-navigation test did not capture $capture."
+            }
+        }
 
         foreach ($kind in $kinds) {
             $sample = Join-Path $sampleDirectory "box-with-unbounded-$kind.step"
@@ -668,7 +674,7 @@ if ($Phase -eq 'Test') {
             [Environment]::SetEnvironmentVariable($key, $savedEnvironment[$key], 'Process')
         }
         Get-ChildItem $build -Filter 'test-*-results.txt' -File | Copy-Item -Destination $evidence
-        foreach ($name in @('progressive', 'progressive-loading')) {
+        foreach ($name in @('progressive', 'progressive-loading', 'view-navigation')) {
             $progressiveOutput = Join-Path $build "tests/outputs/$name"
             if (Test-Path $progressiveOutput) { Copy-Item $progressiveOutput $evidence -Recurse -Force }
         }
@@ -725,6 +731,8 @@ $stage = Join-Path $output $packageName
 if (Test-Path $stage) { throw "Stage already exists; use a fresh output directory: $stage" }
 New-Item $stage -ItemType Directory | Out-Null
 foreach ($name in @('mayo.exe', 'mayo-conv.exe')) { Copy-Item (Join-Path $bin $name) $stage }
+Get-Content (Join-Path $source 'scripts/measure-windows-interaction.ps1') -Raw |
+    Set-Content (Join-Path $stage 'Measure-Mayo.ps1') -Encoding utf8BOM
 Get-ChildItem $bin -Filter '*.dll' -File | Where-Object Name -NotLike 'Qt5Test*' | Copy-Item -Destination $stage
 if (Test-Path (Join-Path $stage 'opengl32.dll')) { throw 'The portable package must not contain the CI Mesa OpenGL driver.' }
 
@@ -828,6 +836,23 @@ Mayo $ReleaseTag — Windows x64 渐进加载版
 8. 反馈时请提供模型文件大小/零件数量、CPU/内存/显卡、各阶段耗时和异常截图。
    可使用包内公开样例说明问题，不必上传保密工业模型。
 
+本机真实模型采样（Windows PowerShell 5.1 / PowerShell 7）：
+在包所在目录打开 PowerShell，使用同一台机器、同一显示器、同一窗口大小及显示模式。
+先测纯加载，期间不要旋转/缩放；每轮自动使用独立空预览缓存，完成后自动退出：
+.\Measure-Mayo.ps1 -ModelPath 'D:\models\assembly.step' -Mode LoadOnly -Runs 3 -BaselinePath 'D:\mayo-old\mayo.exe' -DisplayMode '着色+边线'
+再采样真实操作（窗口保持打开，操作结束后关闭 Mayo 才生成本轮汇总）：
+.\Measure-Mayo.ps1 -ModelPath 'D:\models\assembly.step' -Mode Interactive -DisplayMode '着色+边线'
+加载时旋转、滚轮缩放并点导航立方体；完整就绪后重复旋转，点击至少 10 个不同零件，
+观察模型树定位及高亮。脚本将报告每类真实事件的样本数、中位数、p95和最大耗时。
+模型直接从原路径读取；报告、日志与独立缓存仅保存在本机 Documents/MayoMeasurements，
+不复制或上传原始 STEP。可用 -OutputDirectory 指定一个新的本地结果目录。
+显示模式由 -DisplayMode 记录并由操作者保持一致，脚本不自动更改程序显示设置。
+旧版（包括 progressive.3）没有交互trace时，结果标记为不可用，不以 0ms代替；
+只有双方同口径的实测数据才能比较旋转或点选延迟，不从单侧数据推断提速比例。
+程序记录的边界为 Qt 输入handler开始到 OCCT redraw完成、树逻辑同步完成，或树viewport
+Paint事件处理后的回调；这些数值不包含操作系统输入投递与显示器实际呈现延迟。
+手动操作期间的加载耗时只作观察；新旧加载百分比仅在 LoadOnly 模式生成。
+
 samples/progressive/nested-512.step 是公开合成装配：1 个根装配、64 种零件、512 个实例。
 samples/progressive/nested-512-empty-root.step 在同一装配旁增加一个独立、没有几何的
 顶层产品，用于验证空产品不会使整个装配退回等待完整转换的路径；几何零件仍为 64 种、512 实例。
@@ -896,6 +921,9 @@ package-smoke-passed.json 记录在独立打包目录中执行的 CLI 系统信�
     feature = 'progressive-loading'; mesh_quality = 'configured final quality'
     conversion_preview_quality = 'temporary VeryCoarse detached mesh'
     preview_worker_default = 'up to 4, reserve one core; single-core uses synchronous mode'
+    interaction_trace_environment = 'MAYO_INTERACTION_TRACE_FILE'
+    interaction_trace_schema = 1
+    local_measurement_script = 'Measure-Mayo.ps1'
 } | ConvertTo-Json | Set-Content (Join-Path $stage 'BUILD-INFO.json') -Encoding utf8
 
 # Validate the actual package with no Qt/OCCT development directories on PATH,

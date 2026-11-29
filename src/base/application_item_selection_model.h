@@ -23,6 +23,9 @@ public:
     void add(gsl::span<const ApplicationItem> vecItem);
     void remove(const ApplicationItem& item);
     void remove(gsl::span<const ApplicationItem> vecItem);
+    // Replace the selection atomically, reporting one added/removed diff.
+    // Duplicate input items and changes in ordering do not emit extra events.
+    void replace(gsl::span<const ApplicationItem> vecItem);
 //    void toggle(const ApplicationItem& item);
 //    void toggle(gsl::span<ApplicationItem> item);
 

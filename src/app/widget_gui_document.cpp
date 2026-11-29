@@ -11,6 +11,7 @@
 #include "../gui/v3d_view_camera_animation.h"
 #include "../qtbackend/qt_animation_backend.h"
 #include "button_flat.h"
+#include "interaction_trace.h"
 #include "theme.h"
 #include "widget_clip_planes.h"
 #include "widget_explode_assembly.h"
@@ -27,6 +28,7 @@
 #include <QtWidgets/QProxyStyle>
 #include <QtWidgets/QWidgetAction>
 #include <Standard_Version.hxx>
+#include <AIS_ViewCube.hxx>
 
 namespace Mayo {
 
@@ -118,6 +120,7 @@ WidgetGuiDocument::WidgetGuiDocument(GuiDocument* guiDoc, QWidget* parent)
             m_qtOccView->redraw();
     });
     QObject::connect(m_btnFitAll, &ButtonFlat::clicked, this, [=]{
+        m_guiDoc->notifyUserCameraChange();
         m_guiDoc->runViewCameraAnimation([=](OccHandle<V3d_View> view) {
             auto bndBoxFlags = GuiDocument::OnlySelectedGraphics | GuiDocument::OnlyVisibleGraphics;
             GraphicsUtils::V3dView_fitAll(view, this->guiDocument()->graphicsBoundingBox(bndBoxFlags));
@@ -127,19 +130,25 @@ WidgetGuiDocument::WidgetGuiDocument(GuiDocument* guiDoc, QWidget* parent)
     QObject::connect(m_btnEditClipping, &ButtonFlat::checked, this, &WidgetGuiDocument::toggleWidgetClipPlanes);
     QObject::connect(m_btnExplode, &ButtonFlat::checked, this, &WidgetGuiDocument::toggleWidgetExplode);
     QObject::connect(m_btnMeasure, &ButtonFlat::checked, this, &WidgetGuiDocument::toggleWidgetMeasure);
-    m_controller->signalDynamicActionStarted.connectSlot([=]{ m_guiDoc->stopViewCameraAnimation(); });
-    m_controller->signalViewScaled.connectSlot([=]{ m_guiDoc->stopViewCameraAnimation(); });
+    const auto onUserCameraChange = [=] {
+        m_guiDoc->notifyUserCameraChange();
+        m_guiDoc->stopViewCameraAnimation();
+    };
+    m_controller->signalDynamicActionStarted.connectSlot(onUserCameraChange);
+    m_controller->signalViewScaled.connectSlot(onUserCameraChange);
     m_controller->signalMouseButtonClicked.connectSlot([=](Aspect_VKeyMouse btn) {
-        if (m_guiDoc->document()->isLoading())
-            return;
-
-        if (btn == Aspect_VKeyMouse_LeftButton && !m_guiDoc->processAction(gfxScene->currentHighlightedOwner())) {
-            gfxScene->select();
-            m_qtOccView->redraw();
+        // View-cube actions operate on the camera and remain available while
+        // source geometry is owned by the importer. The document dispatches
+        // model selection separately, only after safe source publication.
+        if (btn == Aspect_VKeyMouse_LeftButton
+                && !OccHandle<AIS_ViewCubeOwner>::DownCast(gfxScene->currentHighlightedOwner()).IsNull()) {
+            InteractionTrace::setCurrentAction("cube_rotate");
         }
+        if (m_guiDoc->processViewMouseClick(btn))
+            m_qtOccView->redraw();
     });
     m_controller->signalMultiSelectionToggled.connectSlot([=](bool on) {
-        if (m_guiDoc->document()->isLoading())
+        if (!m_guiDoc->isModelPublished())
             return;
 
         auto mode = on ? GraphicsScene::SelectionMode::Multi : GraphicsScene::SelectionMode::Single;
@@ -159,6 +168,15 @@ WidgetGuiDocument::WidgetGuiDocument(GuiDocument* guiDoc, QWidget* parent)
     m_loadingConnection = m_guiDoc->document()->signalLoadingChanged.connectSlot(
         &WidgetGuiDocument::updateLoadingState, this
     );
+    m_modelPublishedConnection = m_guiDoc->signalModelPublished.connectSlot([=] {
+        this->updateLoadingState(m_guiDoc->document()->isLoading());
+    });
+    InteractionTrace::registerView(m_qtOccView->widget(), m_guiDoc->document()->identifier(), [=] {
+        return m_guiDoc->document()->isLoading();
+    });
+    m_frameRenderedConnection = m_qtOccView->signalFrameRendered.connectSlot([=] {
+        InteractionTrace::frameRendered(m_qtOccView->widget());
+    });
     this->updateLoadingState(m_guiDoc->document()->isLoading());
 }
 
@@ -287,7 +305,7 @@ void WidgetGuiDocument::updateLoadingState(bool loading)
     if (m_btnVisibility)
         m_btnVisibility->setEnabled(!loading);
     m_guiDoc->graphicsScene()->setSelectionMode(
-        loading ? GraphicsScene::SelectionMode::None : GraphicsScene::SelectionMode::Single
+        m_guiDoc->isModelPublished() ? GraphicsScene::SelectionMode::Single : GraphicsScene::SelectionMode::None
     );
 }
 

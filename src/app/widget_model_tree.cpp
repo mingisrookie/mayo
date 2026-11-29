@@ -9,7 +9,9 @@
 #include "../base/application_item_selection_model.h"
 #include "../base/document.h"
 #include "../gui/gui_application.h"
+#include "../qtcommon/filepath_conv.h"
 #include "../qtcommon/qtcore_utils.h"
+#include "interaction_trace.h"
 #include "item_view_buttons.h"
 #include "theme.h"
 #include "app_module.h"
@@ -20,6 +22,7 @@
 #include <QtCore/QPointer>
 #include <QtCore/QTimer>
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QSignalBlocker>
 #include <QtGui/QMouseEvent>
 #include <QtWidgets/QTreeWidget>
 #include <QtWidgets/QTreeWidgetItemIterator>
@@ -184,6 +187,7 @@ WidgetModelTree::WidgetModelTree(QWidget* widget)
 
 WidgetModelTree::~WidgetModelTree()
 {
+    m_connections.clear();
     m_populationTimer->stop();
     m_pendingPopulation.clear();
     delete m_ui;
@@ -210,20 +214,24 @@ void WidgetModelTree::registerGuiApplication(GuiApplication* guiApp)
     if (m_guiApp == guiApp)
         return;
 
+    m_connections.clear();
     m_guiApp = guiApp;
     auto app = guiApp->application();
-    app->signalDocumentAdded.connectSlot(&WidgetModelTree::onDocumentAdded, this);
-    app->signalDocumentAboutToClose.connectSlot(&WidgetModelTree::onDocumentAboutToClose, this);
-    app->signalDocumentNameChanged.connectSlot(&WidgetModelTree::onDocumentNameChanged, this);
-    app->signalDocumentEntityAdded.connectSlot(&WidgetModelTree::onDocumentEntityAdded, this);
-    app->signalDocumentEntityAboutToBeDestroyed.connectSlot(&WidgetModelTree::onDocumentEntityAboutToBeDestroyed, this);
+    m_connections.emplace_back(app->signalDocumentAdded.connectSlot(&WidgetModelTree::onDocumentAdded, this));
+    m_connections.emplace_back(app->signalDocumentAboutToClose.connectSlot(&WidgetModelTree::onDocumentAboutToClose, this));
+    m_connections.emplace_back(app->signalDocumentNameChanged.connectSlot(&WidgetModelTree::onDocumentNameChanged, this));
+    m_connections.emplace_back(app->signalDocumentEntityAdded.connectSlot(&WidgetModelTree::onDocumentEntityAdded, this));
+    m_connections.emplace_back(app->signalDocumentEntityAboutToBeDestroyed.connectSlot(&WidgetModelTree::onDocumentEntityAboutToBeDestroyed, this));
 
-    m_guiApp->selectionModel()->signalChanged.connectSlot(&WidgetModelTree::onApplicationItemSelectionModelChanged, this);
-    m_guiApp->signalGuiDocumentAdded.connectSlot([=](GuiDocument* guiDoc) {
-        guiDoc->signalNodesVisibilityChanged.connectSlot([=](const GuiDocument::MapVisibilityByTreeNodeId& mapNodeId) {
+    m_connections.emplace_back(m_guiApp->selectionModel()->signalChanged.connectSlot(&WidgetModelTree::onApplicationItemSelectionModelChanged, this));
+    m_connections.emplace_back(m_guiApp->signalGuiDocumentAdded.connectSlot([=](GuiDocument* guiDoc) {
+        m_connections.emplace_back(guiDoc->signalNodesVisibilityChanged.connectSlot([=](const GuiDocument::MapVisibilityByTreeNodeId& mapNodeId) {
             this->onNodesVisibilityChanged(guiDoc, mapNodeId);
-        });
-    });
+        }));
+        m_connections.emplace_back(guiDoc->signalModelPublished.connectSlot([this] {
+            this->updateLoadingState();
+        }));
+    }));
 
     this->connectTreeWidgetDocumentSelectionChanged(true);
 }
@@ -261,6 +269,12 @@ DocumentTreeNode WidgetModelTree::documentTreeNode(const QTreeWidgetItem* treeIt
 void WidgetModelTree::setDocumentTreeNode(QTreeWidgetItem* treeItem, const DocumentTreeNode& node)
 {
     Internal::setTreeItemDocumentTreeNode(treeItem, node);
+    // Resumable builders attach each row before assigning its occurrence id.
+    // Index that exact id immediately; repeated product labels are not keys.
+    QTreeWidget* tree = treeItem->treeWidget();
+    auto owner = tree ? qobject_cast<WidgetModelTree*>(tree->parentWidget()) : nullptr;
+    if (owner)
+        owner->indexTreeItem(treeItem);
 }
 
 void WidgetModelTree::setDocument(QTreeWidgetItem* treeItem, const DocumentPtr& doc)
@@ -284,6 +298,7 @@ void WidgetModelTree::onDocumentAdded(const DocumentPtr& doc)
     Internal::setTreeItemDocument(treeItem, doc);
     Q_ASSERT(Internal::treeItemDocument(treeItem) == doc);
     m_ui->treeWidget_Model->addTopLevelItem(treeItem);
+    m_documentItems[doc->identifier()] = treeItem;
     const QPointer<WidgetModelTree> guardedThis(this);
     doc->signalLoadingChanged.connectSlot([guardedThis](bool) {
         if (guardedThis)
@@ -294,13 +309,32 @@ void WidgetModelTree::onDocumentAdded(const DocumentPtr& doc)
 
 void WidgetModelTree::updateLoadingState()
 {
-    // The shared tree can contain several documents. Keep its editing/selection disabled while
-    // an importer owns any document, while document tabs and 3D navigation remain available.
-    bool loading = !m_pendingPopulation.empty();
-    for (const GuiDocument* guiDoc : m_guiApp->guiDocuments())
-        loading = loading || guiDoc->document()->isLoading();
+    // Keep scrolling and other documents available. A loading document stays
+    // protected only until the importer releases its source XDE model. Its
+    // already-published rows can be used during budgeted final population.
+    this->setEnabled(true);
+    for (const auto& entry : m_documentItems) {
+        QTreeWidgetItem* item = entry.second;
+        const DocumentPtr doc = Internal::treeItemDocument(item);
+        item->setDisabled(!this->canInteractWithDocument(doc));
+        if (doc->isLoading() && item->isDisabled()) {
+            item->setToolTip(0, tr("Geometry is still being converted. The model hierarchy becomes available when conversion is complete."));
+        }
+        else if (doc->isLoading()) {
+            item->setToolTip(0, tr("The model hierarchy is available. Final presentations are still being prepared."));
+        }
+        else {
+            item->setToolTip(0, filepathTo<QString>(doc->filePath()));
+        }
+    }
+}
 
-    this->setEnabled(!loading);
+bool WidgetModelTree::canInteractWithDocument(const DocumentPtr& doc) const
+{
+    if (!doc || !m_guiApp)
+        return false;
+    const GuiDocument* guiDoc = m_guiApp->findGuiDocument(doc);
+    return guiDoc ? guiDoc->isModelPublished() : !doc->isLoading();
 }
 
 void WidgetModelTree::onDocumentAboutToClose(const DocumentPtr& doc)
@@ -309,7 +343,12 @@ void WidgetModelTree::onDocumentAboutToClose(const DocumentPtr& doc)
     m_pendingPopulation.erase(std::remove_if(m_pendingPopulation.begin(), m_pendingPopulation.end(),
         [=](const PendingPopulation& job) { return job.docId == id; }), m_pendingPopulation.end());
     m_populationErrors.erase(id);
-    delete this->findTreeItem(doc);
+    QTreeWidgetItem* documentItem = this->findTreeItem(doc);
+    m_documentItems.erase(id);
+    m_nodeItems.erase(id);
+    // Qt can emit selection changes during row destruction. No callback may
+    // find a stale pointer to a row which is already being removed.
+    delete documentItem;
     this->updateLoadingState();
 }
 
@@ -330,26 +369,78 @@ QTreeWidgetItem* WidgetModelTree::loadDocumentEntity(const DocumentTreeNode& nod
 
 QTreeWidgetItem* WidgetModelTree::findTreeItem(const DocumentPtr& doc) const
 {
-    for (int i = 0; i < m_ui->treeWidget_Model->topLevelItemCount(); ++i) {
-        QTreeWidgetItem* treeItem = m_ui->treeWidget_Model->topLevelItem(i);
-        if (Internal::treeItemDocument(treeItem) == doc)
-            return treeItem;
-    }
-
-    return nullptr;
+    if (!doc)
+        return nullptr;
+    const auto found = m_documentItems.find(doc->identifier());
+    return found != m_documentItems.end() ? found->second : nullptr;
 }
 
 QTreeWidgetItem* WidgetModelTree::findTreeItem(const DocumentTreeNode& node) const
 {
-    QTreeWidgetItem* treeItemDoc = this->findTreeItem(node.document());
-    if (treeItemDoc) {
-        for (QTreeWidgetItemIterator it(treeItemDoc); *it; ++it) {
-            if (Internal::treeItemDocumentTreeNode(*it) == node)
-                return *it;
+    if (!node.isValid())
+        return nullptr;
+    const auto doc = m_nodeItems.find(node.document()->identifier());
+    if (doc == m_nodeItems.end())
+        return nullptr;
+    const auto found = doc->second.find(node.id());
+    return found != doc->second.end() ? found->second : nullptr;
+}
+
+void WidgetModelTree::indexTreeItem(QTreeWidgetItem* item)
+{
+    const DocumentTreeNode node = Internal::treeItemDocumentTreeNode(item);
+    if (!node.isValid())
+        return;
+    m_nodeItems[node.document()->identifier()][node.id()] = item;
+    // A parent may have been hidden while this row was still waiting for its
+    // population slice. Initial check state follows the published scene and
+    // must never be interpreted as a new user visibility command.
+    if (m_guiApp && node.document()->isLoading() && (item->flags() & Qt::ItemIsUserCheckable)) {
+        GuiDocument* guiDoc = m_guiApp->findGuiDocument(node.document());
+        if (guiDoc && guiDoc->isModelPublished()) {
+            this->connectTreeModelDataChanged(false);
+            item->setCheckState(0, QtCoreUtils::toQtCheckState(guiDoc->nodeVisibleState(node.id())));
+            this->connectTreeModelDataChanged(true);
         }
     }
+    // A 3D selection can arrive before this budgeted tree row is constructed.
+    if (m_guiApp && m_guiApp->selectionModel()->isSelected(ApplicationItem(node))) {
+        const ApplicationItem selected(node);
+        this->onApplicationItemSelectionModelChanged({ &selected, 1 }, {});
+    }
+}
 
-    return nullptr;
+void WidgetModelTree::indexTreeBranch(QTreeWidgetItem* item)
+{
+    if (!item)
+        return;
+    std::vector<QTreeWidgetItem*> pending{ item };
+    while (!pending.empty()) {
+        QTreeWidgetItem* current = pending.back();
+        pending.pop_back();
+        this->indexTreeItem(current);
+        for (int i = 0; i < current->childCount(); ++i)
+            pending.push_back(current->child(i));
+    }
+}
+
+void WidgetModelTree::unindexTreeBranch(QTreeWidgetItem* item)
+{
+    if (!item)
+        return;
+    std::vector<QTreeWidgetItem*> pending{ item };
+    while (!pending.empty()) {
+        QTreeWidgetItem* current = pending.back();
+        pending.pop_back();
+        const DocumentTreeNode node = Internal::treeItemDocumentTreeNode(current);
+        if (node.isValid()) {
+            const auto doc = m_nodeItems.find(node.document()->identifier());
+            if (doc != m_nodeItems.end())
+                doc->second.erase(node.id());
+        }
+        for (int i = 0; i < current->childCount(); ++i)
+            pending.push_back(current->child(i));
+    }
 }
 
 WidgetModelTreeBuilder* WidgetModelTree::findSupportBuilder(const DocumentPtr& doc) const
@@ -391,6 +482,7 @@ void WidgetModelTree::onDocumentEntityAdded(const DocumentPtr& doc, TreeNodeId e
     QTreeWidgetItem* treeDocEntity = this->loadDocumentEntity({ doc, entityId });
     if (treeDoc) {
         treeDoc->addChild(treeDocEntity);
+        this->indexTreeBranch(treeDocEntity);
         treeDoc->setExpanded(true);
     }
 }
@@ -402,6 +494,7 @@ void WidgetModelTree::onDocumentEntityAboutToBeDestroyed(const DocumentPtr& doc,
         [=](const PendingPopulation& job) { return job.docId == docId && job.rootId == entityId; }),
         m_pendingPopulation.end());
     QTreeWidgetItem* treeItem = this->findTreeItem({ doc, entityId });
+    this->unindexTreeBranch(treeItem);
     delete treeItem;
     this->updateLoadingState();
 }
@@ -462,7 +555,7 @@ void WidgetModelTree::onTreeWidgetDocumentSelectionChanged(
     for (const QModelIndex& index : listSelectedIndex) {
         const QTreeWidgetItem* treeItem = m_ui->treeWidget_Model->itemFromIndex(index);
         const ApplicationItem item = Internal::toApplicationItem(treeItem);
-        if (item.isValid() && !item.document()->isLoading())
+        if (item.isValid() && this->canInteractWithDocument(item.document()))
             vecSelected.push_back(item);
     }
 
@@ -471,34 +564,74 @@ void WidgetModelTree::onTreeWidgetDocumentSelectionChanged(
         vecDeselected.push_back(Internal::toApplicationItem(treeItem));
     }
 
-    m_guiApp->selectionModel()->add(vecSelected);
-    m_guiApp->selectionModel()->remove(vecDeselected);
+    for (const ApplicationItem& item : m_guiApp->selectionModel()->selectedItems()) {
+        if (std::find(vecDeselected.begin(), vecDeselected.end(), item) == vecDeselected.end())
+            vecSelected.push_back(item);
+    }
+    m_guiApp->selectionModel()->replace(vecSelected);
 }
 
 void WidgetModelTree::onApplicationItemSelectionModelChanged(
         gsl::span<const ApplicationItem> selected, gsl::span<const ApplicationItem> deselected
     )
 {
-    this->connectTreeWidgetDocumentSelectionChanged(false);
-    auto _ = gsl::finally([=] { this->connectTreeWidgetDocumentSelectionChanged(true); });
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const QSignalBlocker selectionBlocker(m_ui->treeWidget_Model->selectionModel());
+    std::size_t matched = 0;
+    QTreeWidgetItem* reveal = nullptr;
+    std::vector<QTreeWidgetItem*> updatedRows;
+    ApplicationItem traceItem;
+    const auto markUpdated = [&](QTreeWidgetItem* item) {
+        if (std::find(updatedRows.begin(), updatedRows.end(), item) == updatedRows.end())
+            updatedRows.push_back(item);
+    };
 
-    auto fnSetSelected = [=](gsl::span<const ApplicationItem> spanAppItem, bool on) {
+    auto fnSetSelected = [&](gsl::span<const ApplicationItem> spanAppItem, bool on) {
         for (const ApplicationItem& appItem : spanAppItem) {
-            if (!appItem.isDocumentTreeNode())
+            if (!appItem.isValid())
                 continue;
 
-            QTreeWidgetItem* treeItem = this->findTreeItem(appItem.documentTreeNode());
+            if (!traceItem.isValid())
+                traceItem = appItem;
+            QTreeWidgetItem* treeItem = appItem.isDocumentTreeNode()
+                    ? this->findTreeItem(appItem.documentTreeNode()) : this->findTreeItem(appItem.document());
             if (!treeItem)
                 continue;
 
+            if (treeItem->isSelected() != on)
+                markUpdated(treeItem);
             treeItem->setSelected(on);
-            if (on)
-                m_ui->treeWidget_Model->scrollToItem(treeItem);
+            ++matched;
+            if (on && !reveal) {
+                reveal = treeItem;
+                traceItem = appItem;
+            }
         }
     };
 
-    fnSetSelected(selected, true);
     fnSetSelected(deselected, false);
+    fnSetSelected(selected, true);
+    if (reveal) {
+        for (QTreeWidgetItem* parent = reveal->parent(); parent; parent = parent->parent()) {
+            if (!parent->isExpanded())
+                markUpdated(parent);
+            parent->setExpanded(true);
+        }
+        if (m_ui->treeWidget_Model->currentItem() != reveal)
+            markUpdated(reveal);
+        m_ui->treeWidget_Model->setCurrentItem(reveal, 0, QItemSelectionModel::NoUpdate);
+        m_ui->treeWidget_Model->scrollToItem(reveal, QAbstractItemView::PositionAtCenter);
+    }
+    ++m_selectionSyncStats.events;
+    m_selectionSyncStats.matchedItems = matched;
+    m_selectionSyncStats.lastMs = elapsed.nsecsElapsed() / 1.e6;
+    m_selectionSyncStats.maxMs = std::max(m_selectionSyncStats.maxMs, m_selectionSyncStats.lastMs);
+    InteractionTrace::treeSynchronized(
+        InteractionTrace::currentToken(), m_ui->treeWidget_Model->viewport(),
+        traceItem.isValid() ? traceItem.document()->identifier() : -1,
+        traceItem.isDocumentTreeNode() ? traceItem.documentTreeNode().id() : 0,
+        reveal != nullptr, int(updatedRows.size()));
 }
 
 void WidgetModelTree::connectTreeModelDataChanged(bool on)
@@ -544,7 +677,7 @@ void WidgetModelTree::onTreeModelDataChanged(
         if (!treeNode.isValid())
             return;
 
-        if (treeNode.document()->isLoading())
+        if (!this->canInteractWithDocument(treeNode.document()))
             return;
 
         GuiDocument* guiDoc = m_guiApp->findGuiDocument(treeNode.document());
@@ -560,25 +693,12 @@ void WidgetModelTree::onNodesVisibilityChanged(
         const GuiDocument* guiDoc, const std::unordered_map<TreeNodeId, CheckState>& mapNodeId
     )
 {
-    QTreeWidgetItem* treeItemDoc = this->findTreeItem(guiDoc->document());
-    if (!treeItemDoc)
-        return;
-
     this->connectTreeModelDataChanged(false);
     auto _ = gsl::finally([=]{ this->connectTreeModelDataChanged(true); });
 
-    auto localMapNodeId = mapNodeId;
-    for (QTreeWidgetItemIterator it(treeItemDoc); *it; ++it) {
-        QTreeWidgetItem* treeItem = *it;
-        const DocumentTreeNode docTreeNode = Internal::treeItemDocumentTreeNode(treeItem);
-        auto itNodeVisibleState = localMapNodeId.find(docTreeNode.id());
-        if (itNodeVisibleState != localMapNodeId.cend()) {
-            treeItem->setCheckState(0, QtCoreUtils::toQtCheckState(itNodeVisibleState->second));
-            localMapNodeId.erase(itNodeVisibleState);
-        }
-
-        if (localMapNodeId.empty())
-            return;
+    for (const auto& entry : mapNodeId) {
+        if (QTreeWidgetItem* item = this->findTreeItem({ guiDoc->document(), entry.first }))
+            item->setCheckState(0, QtCoreUtils::toQtCheckState(entry.second));
     }
 }
 
