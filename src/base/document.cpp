@@ -59,6 +59,12 @@ void Document::setFilePath(const FilePath& fp)
     this->signalFilePathChanged.send(fp);
 }
 
+void Document::setLoading(bool on)
+{
+    if (m_isLoading.exchange(on) != on)
+        this->signalLoadingChanged.send(on);
+}
+
 const char* Document::toNameFormat(Document::Format format)
 {
     switch (format) {

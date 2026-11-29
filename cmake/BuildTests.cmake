@@ -119,6 +119,14 @@ target_compile_definitions(mayo-inspect-infinite-faces PRIVATE ${Mayo_CompileDef
 target_compile_options(mayo-inspect-infinite-faces PRIVATE ${Mayo_CompileOptions})
 target_link_libraries(mayo-inspect-infinite-faces PRIVATE MayoCoreLib MayoIOLib Qt${QT_VERSION_MAJOR}::Core)
 
+add_executable(mayo-repro-progressive tests/tools/generate_progressive_assembly.cpp)
+target_compile_definitions(mayo-repro-progressive PRIVATE ${Mayo_CompileDefinitions})
+target_compile_options(mayo-repro-progressive PRIVATE ${Mayo_CompileOptions})
+target_link_libraries(mayo-repro-progressive PRIVATE MayoCoreLib MayoIOLib)
+add_test(NAME test-progressive-step-fixture
+    COMMAND mayo-repro-progressive ${CMAKE_BINARY_DIR}/tests/outputs/progressive
+)
+
 # test-measure
 file(
     GLOB MayoTestMeasure_SourceFiles
@@ -147,6 +155,8 @@ mayo_add_test(
         ${PROJECT_SOURCE_DIR}/src/app/app_module_properties.cpp
         ${PROJECT_SOURCE_DIR}/src/app/app_ui_state.cpp
         ${PROJECT_SOURCE_DIR}/src/app/brep_meshing.cpp
+        ${PROJECT_SOURCE_DIR}/src/app/progressive_mesh.cpp
+        ${PROJECT_SOURCE_DIR}/src/app/preview_cache.cpp
         ${PROJECT_SOURCE_DIR}/src/app/document_files_watcher.cpp
         ${PROJECT_SOURCE_DIR}/src/app/qstring_utils.cpp
         ${PROJECT_SOURCE_DIR}/src/app/qtgui_utils.cpp

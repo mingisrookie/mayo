@@ -4,6 +4,7 @@
 ****************************************************************************/
 
 #include "commands_file.h"
+#include "progressive_loader.h"
 
 #include "../base/application.h"
 #include "../base/io_parameters_provider.h"
@@ -163,8 +164,13 @@ void FileCommandTools::closeDocument(IAppContext* context, Document::Identifier 
 
 void FileCommandTools::closeAllDocuments(IAppContext* context)
 {
-    while (!context->guiApp()->guiDocuments().empty())
-        FileCommandTools::closeDocument(context, context->currentDocument());
+    // A loading document closes asynchronously after its worker has stopped.
+    // Snapshot identifiers so a deferred close cannot make this loop spin forever.
+    std::vector<Document::Identifier> identifiers;
+    for (const GuiDocument* doc : context->guiApp()->guiDocuments())
+        identifiers.push_back(doc->documentIdentifier());
+    for (Document::Identifier id : identifiers)
+        FileCommandTools::closeDocument(context, id);
 }
 
 void FileCommandTools::openDocumentsFromList(IAppContext* context, gsl::span<const FilePath> listFilePath)
@@ -178,32 +184,7 @@ void FileCommandTools::openDocumentsFromList(IAppContext* context, gsl::span<con
             docPtr = app->newDocument();
             docPtr->setName(fp.filename().u8string());
             docPtr->setFilePath(fp);
-            // WARNING
-            // Use the Document identifier instead of handle within the job function(capture)
-            // Using the handle increases the ref count and the task will be released on next
-            // task creation, so the document won't be destroyed
-            const Document::Identifier newDocId = docPtr->identifier();
-            const TaskId taskId = context->taskMgr()->newTask([=](TaskProgress* progress) {
-                QElapsedTimer chrono;
-                chrono.start();
-                const bool okImport = appModule->ioSystem()->importInDocument(
-                    IO::System::ArgsImport()
-                    .setTargetDocument(app->findDocumentByIdentifier(newDocId))
-                    .setFilepath(fp)
-                    .setParametersProvider(appModule->ioParametersProvider())
-                    .setEntityPostProcess([=](TDF_Label labelEntity, TaskProgress* progress) {
-                        BRepMeshingUtils::compute(labelEntity, appModule->properties()->meshingOptions(), progress);
-                    })
-                    .setEntityPostProcessRequiredIf(&IO::formatProvidesBRep)
-                    .setEntityPostProcessInfoProgress(20, Command::textIdTr("Mesh BRep shapes"))
-                    .setMessenger(appModule)
-                    .setTaskProgress(progress)
-                );
-                if (okImport)
-                    appModule->emitInfo(fmt::format(Command::textIdTr("Import time: {}ms"), chrono.elapsed()));
-            });
-            context->taskMgr()->setTitle(taskId, fp.stem().u8string());
-            context->taskMgr()->run(taskId);
+            ProgressiveLoader::start(context, docPtr, fp);
             appModule->properties()->recentFiles.prepend(fp);
         }
         else {
@@ -222,6 +203,8 @@ void FileCommandTools::importInDocument(
         IAppContext* context, const DocumentPtr& targetDoc, gsl::span<const FilePath> listFilePaths
     )
 {
+    if (!targetDoc || targetDoc->isLoading())
+        return;
     // WARNING
     // Use the Document identifier instead of handle within the job function(capture)
     // Using the handle increases the ref count and the task will be released on next task creation,
@@ -408,6 +391,9 @@ void CommandImportInCurrentDocument::execute()
 
 bool CommandImportInCurrentDocument::getEnabledStatus() const
 {
+    const auto doc = this->app()->findDocumentByIdentifier(this->currentDocument());
+    if (!doc || doc->isLoading())
+        return false;
     return this->app()->documentCount() != 0
            && this->context()->currentPage() == IAppContext::Page::Documents;
 }
@@ -424,6 +410,12 @@ CommandExportSelectedApplicationItems::CommandExportSelectedApplicationItems(IAp
 void CommandExportSelectedApplicationItems::execute()
 {
     auto appModule = AppModule::get();
+    for (const ApplicationItem& item : this->guiApp()->selectionModel()->selectedItems()) {
+        if (item.document() && item.document()->isLoading()) {
+            appModule->emitWarning(Command::textIdTr("Wait for the complete model before exporting"));
+            return;
+        }
+    }
     if (this->guiApp()->selectionModel()->selectedItems().empty()) {
         appModule->emitError(Command::textIdTr("No item selected for export"));
         return;
@@ -473,6 +465,10 @@ void CommandExportSelectedApplicationItems::execute()
 
 bool CommandExportSelectedApplicationItems::getEnabledStatus() const
 {
+    for (const ApplicationItem& item : this->guiApp()->selectionModel()->selectedItems()) {
+        if (item.document() && item.document()->isLoading())
+            return false;
+    }
     return this->app()->documentCount() != 0
             && this->context()->currentPage() == IAppContext::Page::Documents;
 }

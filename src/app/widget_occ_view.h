@@ -6,6 +6,7 @@
 #pragma once
 
 #include "../base/occ_handle.h"
+#include "../base/signal.h"
 
 #include <Graphic3d_GraphicDriver.hxx>
 #include <Standard_Version.hxx>
@@ -35,6 +36,9 @@ public:
     using Creator = std::function<IWidgetOccView* (const OccHandle<V3d_View>&, QWidget*)>;
     static void setCreator(Creator fn);
     static IWidgetOccView* create(const OccHandle<V3d_View>& view, QWidget* parent = nullptr);
+
+    // Emitted after OCCT has rendered the scene, not when a redraw is merely requested.
+    Signal<> signalFrameRendered;
 
 protected:
     explicit IWidgetOccView(const OccHandle<V3d_View>& view) : m_view(view) {}

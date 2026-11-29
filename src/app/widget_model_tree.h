@@ -10,11 +10,15 @@
 
 #include <QtWidgets/QWidget>
 #include <functional>
+#include <deque>
 #include <memory>
+#include <string>
+#include <unordered_map>
 
 class QItemSelection;
 class QTreeWidget;
 class QTreeWidgetItem;
+class QTimer;
 
 namespace Mayo {
 
@@ -41,6 +45,8 @@ public:
     void registerGuiApplication(GuiApplication* guiApp);
 
     WidgetModelTree_UserActions createUserActions(QObject* parent);
+    bool hasPendingPopulation(Document::Identifier docId) const;
+    bool hasPopulationFailed(Document::Identifier docId) const;
 
     // For builders
     static void addPrototypeBuilder(BuilderPtr builder);
@@ -58,6 +64,8 @@ private:
     void onDocumentNameChanged(const DocumentPtr& doc, const std::string& name);
     void onDocumentEntityAdded(const DocumentPtr& doc, TreeNodeId entityId);
     void onDocumentEntityAboutToBeDestroyed(const DocumentPtr& doc, TreeNodeId entityId);
+    void updateLoadingState();
+    void processPendingPopulation();
 
     void onTreeWidgetDocumentSelectionChanged(
         const QItemSelection& selected, const QItemSelection& deselected
@@ -90,6 +98,15 @@ private:
     QString m_refItemTextTemplate;
     QMetaObject::Connection m_connTreeModelDataChanged;
     QMetaObject::Connection m_connTreeWidgetDocumentSelectionChanged;
+
+    struct PendingPopulation {
+        Document::Identifier docId;
+        TreeNodeId rootId;
+        std::function<bool()> step;
+    };
+    QTimer* m_populationTimer = nullptr;
+    std::deque<PendingPopulation> m_pendingPopulation;
+    std::unordered_map<Document::Identifier, std::string> m_populationErrors;
 };
 
 } // namespace Mayo

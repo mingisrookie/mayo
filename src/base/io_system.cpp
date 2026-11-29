@@ -19,6 +19,7 @@
 #include <gsl/util>
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <locale>
 #include <optional>
@@ -31,6 +32,23 @@
 namespace Mayo::IO {
 
 namespace {
+
+class ImportStageTimer {
+public:
+    ImportStageTimer(const System::ArgsImport& args, System::ImportStage stage)
+        : m_args(args), m_stage(stage), m_start(std::chrono::steady_clock::now()) {}
+    ~ImportStageTimer() {
+        if (m_args.stageFinished) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - m_start).count();
+            m_args.stageFinished(m_stage, ms);
+        }
+    }
+private:
+    const System::ArgsImport& m_args;
+    System::ImportStage m_stage;
+    std::chrono::steady_clock::time_point m_start;
+};
 
 bool containsFormat(gsl::span<const Format> spanFormat, Format format)
 {
@@ -115,16 +133,19 @@ struct ImportTaskData {
     NCollection_Sequence<TDF_Label> seqTransferredEntity;
     bool readSuccess = false;
     bool transferred = false; // Is transfer done ?
+    bool postProcessSuccess = true;
     MessageCollecter messenger;
 };
 
 bool success(const ImportTaskData& taskData)
 {
-    return taskData.readSuccess && !taskData.seqTransferredEntity.IsEmpty();
+    return taskData.readSuccess && taskData.postProcessSuccess
+            && !taskData.seqTransferredEntity.IsEmpty();
 }
 
 void readFile(ImportTaskData& taskData, const System& ioSystem, const System::ArgsImport& args)
 {
+    ImportStageTimer timer(args, System::ImportStage::Read);
     auto error = [&](std::string_view trErrorMsg) {
         taskData.messenger.error() << trErrorMsg;
         taskData.readSuccess = false;
@@ -168,6 +189,7 @@ void readFile(ImportTaskData& taskData, const System& ioSystem, const System::Ar
 
 void transfer(ImportTaskData& taskData, const System::ArgsImport& args)
 {
+    ImportStageTimer timer(args, System::ImportStage::Transfer);
     if (!taskData.readSuccess)
         return;
 
@@ -190,10 +212,14 @@ void transfer(ImportTaskData& taskData, const System::ArgsImport& args)
     }
 
     taskData.transferred = true;
+    if (success(taskData) && !TaskProgress::isAbortRequested(taskData.progress)
+            && args.transferCompleted)
+        args.transferCompleted(taskData.seqTransferredEntity, *taskData.reader);
 }
 
 void postProcess(ImportTaskData& taskData, const System::ArgsImport& args)
 {
+    ImportStageTimer timer(args, System::ImportStage::PostProcess);
     if (!success(taskData))
         return;
 
@@ -205,24 +231,34 @@ void postProcess(ImportTaskData& taskData, const System::ArgsImport& args)
     );
     const double subPortionSize = 100. / static_cast<double>(taskData.seqTransferredEntity.Size());
     for (const TDF_Label& labelEntity : taskData.seqTransferredEntity) {
+        if (progress.isAbortRequested())
+            return;
         TaskProgress subProgress(&progress, subPortionSize);
-        noThrowExec(
+        auto result = noThrowExec(
             [&]{ args.entityPostProcess(labelEntity, &subProgress); },
             messengerErrorHandler(&taskData.messenger)
         );
+        if (!result)
+            taskData.postProcessSuccess = false;
     }
 }
 
-void addModelTreeEntities(const ImportTaskData& taskData, const DocumentPtr& targetDoc)
+void addModelTreeEntities(const ImportTaskData& taskData, const System::ArgsImport& args)
 {
-    if (!success(taskData))
+    ImportStageTimer timer(args, System::ImportStage::Publish);
+    if (!success(taskData) || TaskProgress::isAbortRequested(taskData.progress))
         return;
+
+    if (args.publishEntities) {
+        args.publishEntities(taskData.seqTransferredEntity);
+        return;
+    }
 
     // Need to call Document::addEntityTreeNodeSequence() instead of addEntityTreeNode() in
     // for() loop. The former function doesn't interleave update of the model tree and emission
     // of "entity added" signal for each entity. This prevents data race to happen on the
     // Document's model tree within slots connected to signal(and living in other threads)
-    targetDoc->addEntityTreeNodeSequence(taskData.seqTransferredEntity);
+    args.targetDocument->addEntityTreeNodeSequence(taskData.seqTransferredEntity);
 }
 
 void dispatchMessages(ImportTaskData& taskData, Messenger* targetMessenger)
@@ -281,7 +317,7 @@ void importMultiFiles(
         if (task) {
             transfer(*task, args);
             postProcess(*task, args);
-            addModelTreeEntities(*task, args.targetDocument);
+            addModelTreeEntities(*task, args);
             dispatchMessages(*task, messenger);
             // Mark the task as "processed" even if reading failed
             task->transferred = true;
@@ -462,9 +498,9 @@ bool System::importInDocument(const ArgsImport& args) const
         readFile(taskData, *this, args);
         transfer(taskData, args);
         postProcess(taskData, args);
-        addModelTreeEntities(taskData, args.targetDocument);
+        addModelTreeEntities(taskData, args);
         dispatchMessages(taskData, messenger);
-        return success(taskData);
+        return success(taskData) && !rootProgress->isAbortRequested();
     }
     else {
         // Multiple files case
@@ -663,6 +699,26 @@ System::ArgsImport& System::ArgsImport::setMessenger(Messenger* messenger)
 System::ArgsImport& System::ArgsImport::setTaskProgress(TaskProgress* progress)
 {
     this->progress = progress;
+    return *this;
+}
+
+System::ArgsImport& System::ArgsImport::setStageFinished(std::function<void(ImportStage, double)> fn)
+{
+    this->stageFinished = std::move(fn);
+    return *this;
+}
+
+System::ArgsImport& System::ArgsImport::setTransferCompleted(
+        std::function<void(const NCollection_Sequence<TDF_Label>&, const Reader&)> fn)
+{
+    this->transferCompleted = std::move(fn);
+    return *this;
+}
+
+System::ArgsImport& System::ArgsImport::setPublishEntities(
+        std::function<void(const NCollection_Sequence<TDF_Label>&)> fn)
+{
+    this->publishEntities = std::move(fn);
     return *this;
 }
 

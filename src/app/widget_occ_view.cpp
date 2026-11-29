@@ -140,6 +140,7 @@ void QOpenGLWidgetOccView::paintGL()
 
     // Reset global GL state after OCCT before redrawing Qt
     QtOpenGlUtils::resetGlStateAfterOcct(this->v3dView());
+    this->signalFrameRendered.send();
 }
 
 #endif // OCC_VERSION_HEX >= 0x070600
@@ -169,6 +170,7 @@ OccHandle<Graphic3d_GraphicDriver> QWidgetOccView::createCompatibleGraphicsDrive
 void QWidgetOccView::redraw()
 {
     this->v3dView()->Redraw();
+    this->signalFrameRendered.send();
 }
 
 QWidgetOccView* QWidgetOccView::create(const OccHandle<V3d_View>& view, QWidget* parent)
@@ -192,6 +194,7 @@ void QWidgetOccView::showEvent(QShowEvent*)
 void QWidgetOccView::paintEvent(QPaintEvent*)
 {
     this->v3dView()->Redraw();
+    this->signalFrameRendered.send();
 }
 
 void QWidgetOccView::resizeEvent(QResizeEvent* event)

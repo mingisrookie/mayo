@@ -95,6 +95,8 @@ public:
     //
 
     // Contains arguments for the importInDocument() function
+    enum class ImportStage { Read, Transfer, PostProcess, Publish };
+
     struct ArgsImport {
         // Target document where entities read from `filepaths` will be imported
         DocumentPtr targetDocument;
@@ -128,6 +130,17 @@ public:
         // Optional: the indicator object used to report progress of the import operation
         TaskProgress* progress = nullptr;
 
+        // Optional observer, invoked on the importing thread with actual elapsed milliseconds.
+        // Progress percentages are work weights and must not be used as timings.
+        std::function<void(ImportStage, double)> stageFinished;
+
+        // Invoked after the complete geometry/attribute transfer and before meshing.
+        std::function<void(const NCollection_Sequence<TDF_Label>&, const Reader&)> transferCompleted;
+
+        // Override publication of the model tree. A GUI importer can retain the labels and
+        // publish them on its UI thread only after the worker has relinquished the document.
+        std::function<void(const NCollection_Sequence<TDF_Label>&)> publishEntities;
+
         // Helper functions to provide fluent-like interface over ArgsImport
         // See also https://en.wikipedia.org/wiki/Fluent_interface
         ArgsImport& setTargetDocument(const DocumentPtr& document);
@@ -141,6 +154,9 @@ public:
 
         ArgsImport& setMessenger(Messenger* messenger);
         ArgsImport& setTaskProgress(TaskProgress* progress);
+        ArgsImport& setStageFinished(std::function<void(ImportStage, double)> fn);
+        ArgsImport& setTransferCompleted(std::function<void(const NCollection_Sequence<TDF_Label>&, const Reader&)> fn);
+        ArgsImport& setPublishEntities(std::function<void(const NCollection_Sequence<TDF_Label>&)> fn);
     };
 
     bool importInDocument(const ArgsImport& args) const;

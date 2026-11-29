@@ -1,0 +1,669 @@
+/****************************************************************************
+** Copyright (c) 2026, Fougue SAS <https://www.fougue.pro>
+** SPDX-License-Identifier: BSD-2-Clause
+****************************************************************************/
+
+#include "progressive_loader.h"
+
+#include "app_module.h"
+#include "app_module_properties.h"
+#include "commands_api.h"
+#include "preview_cache.h"
+#include "progressive_mesh.h"
+#include "widget_gui_document.h"
+#include "widget_occ_view.h"
+#include "widget_model_tree.h"
+#include "../base/application.h"
+#include "../base/document.h"
+#include "../base/io_parameters_provider.h"
+#include "../base/io_system.h"
+#include "../base/property_value_conversion.h"
+#include "../base/task_manager.h"
+#include "../base/task_progress.h"
+#include "../gui/gui_application.h"
+#include "../gui/gui_document.h"
+#include "../qtcommon/filepath_conv.h"
+
+#include <common/mayo_version.h>
+#include <Standard_Version.hxx>
+#include <QtCore/QCoreApplication>
+#include <QtCore/QCryptographicHash>
+#include <QtCore/QDataStream>
+#include <QtCore/QDateTime>
+#include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QFileInfo>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
+#include <QtCore/QPointer>
+#include <QtCore/QSaveFile>
+#include <QtCore/QStandardPaths>
+#include <QtCore/QTimer>
+#include <QtWidgets/QLabel>
+#include <QtWidgets/QWidget>
+
+#include <array>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <type_traits>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <sys/resource.h>
+#endif
+
+namespace Mayo {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using PreviewPtr = std::shared_ptr<const MeshPreview>;
+
+double elapsedMs(Clock::time_point from)
+{
+    return std::chrono::duration<double, std::milli>(Clock::now() - from).count();
+}
+
+bool environmentOff(const char* name)
+{
+    return qEnvironmentVariableIsSet(name) && qEnvironmentVariableIntValue(name) == 0;
+}
+
+QString loadingTr(const char* source)
+{
+    return QCoreApplication::translate("Mayo::ProgressiveLoader", source);
+}
+
+// The registry is UI-thread only. No worker ever looks up a document in Application
+// or a task in TaskManager, whose maps are also UI-thread affine.
+int activeLoadCount = 0;
+bool anyLoadFailed = false;
+
+struct FrozenParameters : IO::ParametersProvider {
+    IO::Format format = IO::Format_Unknown;
+    std::unique_ptr<PropertyGroup> reader;
+    const PropertyGroup* findReaderParameters(IO::Format f) const override {
+        return f == format ? reader.get() : nullptr;
+    }
+    const PropertyGroup* findWriterParameters(IO::Format) const override { return nullptr; }
+};
+
+QByteArray parameterFingerprint(
+        const FrozenParameters& params, const BRepMeshingOptions& meshing, bool expandCompounds)
+{
+    QByteArray bytes;
+    QDataStream out(&bytes, QIODevice::WriteOnly);
+    out.setVersion(QDataStream::Qt_5_12);
+    out << QStringLiteral("Mayo-progressive-preview-1") << QStringLiteral(OCC_VERSION_COMPLETE)
+        << QString::fromUtf8(strVersion) << QString::fromUtf8(strVersionCommitId)
+        << qint32(params.format) << qint32(meshing.quality) << expandCompounds;
+    out << meshing.customChordalDeflection.value() << meshing.customAngularDeflection.value()
+        << meshing.customRelative;
+    for (auto quality : { BRepMeshingOptions::Quality::VeryCoarse, BRepMeshingOptions::Quality::Coarse,
+                         BRepMeshingOptions::Quality::Normal, BRepMeshingOptions::Quality::Precise,
+                         BRepMeshingOptions::Quality::VeryPrecise }) {
+        const auto& coeff = meshing.coefficients(quality);
+        out << coeff.chordalDeflection << coeff.angularDeflection;
+    }
+    PropertyValueConversion conversion;
+    if (params.reader) {
+        for (const Property* prop : params.reader->properties()) {
+            const auto name = prop->name().key;
+            out << QString::fromUtf8(name.data(), int(name.size()));
+            const auto variant = conversion.toVariant(*prop);
+            out << quint32(variant.index());
+            std::visit([&out](const auto& value) {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, double>) out << value;
+                else if constexpr (std::is_same_v<T, int>) out << qint32(value);
+                else if constexpr (std::is_same_v<T, std::string>) out << QByteArray(value.data(), int(value.size()));
+                else if constexpr (std::is_same_v<T, std::vector<uint8_t>>)
+                    out << QByteArray(reinterpret_cast<const char*>(value.data()), int(value.size()));
+            }, variant.asBaseVariant());
+        }
+    }
+    return bytes;
+}
+
+// A complete content digest is necessary: same-name, same-size STEP revisions
+// must never reuse an earlier preview. External-document markers conservatively
+// disable cache admission even if a reader failed to resolve such a reference.
+QString sourceFingerprint(const FilePath& path, const QByteArray& parameters,
+                          const std::function<bool()>& canceled)
+{
+    QFile file(filepathTo<QString>(path));
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(parameters);
+    QByteArray tail;
+    while (!file.atEnd()) {
+        if (canceled())
+            return {};
+        const QByteArray chunk = file.read(1024 * 1024);
+        if (chunk.isEmpty() && file.error() != QFileDevice::NoError)
+            return {};
+        const QByteArray scan = (tail + chunk).toUpper();
+        if (scan.contains("DOCUMENT_FILE") || scan.contains("EXTERNAL_SOURCE")
+                || scan.contains("EXTERNALLY_DEFINED"))
+            return {};
+        tail = chunk.right(64);
+        hash.addData(chunk);
+    }
+    return QString::fromLatin1(hash.result().toHex());
+}
+
+struct LoadingSession {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<PreviewPtr> previews;
+    std::size_t queuedBytes = 0;
+    std::size_t peakQueuedBytes = 0;
+    std::atomic<bool> canceled{false};
+    std::atomic<bool> workerDone{false};
+    bool success = false;
+    bool cacheHit = false;
+    bool cacheSaved = false;
+    NCollection_Sequence<TDF_Label> entities;
+    Bnd_Box bounds;
+    bool boundsReady = false;
+    std::array<double, 4> stageMs{};
+    double sourceHashMs = 0.;
+    double cacheReadMs = 0.;
+    double cacheWriteMs = 0.;
+    double workerMs = 0.;
+    std::size_t products = 0;
+    std::size_t triangles = 0;
+    std::size_t instances = 0;
+    Clock::time_point start = Clock::now();
+
+    void cancel() {
+        canceled = true;
+        changed.notify_all();
+    }
+
+    bool enqueue(PreviewPtr preview, TaskProgress* progress) {
+        std::unique_lock<std::mutex> lock(mutex);
+        constexpr std::size_t byteLimit = 32 * 1024 * 1024;
+        // One oversized product is allowed on an otherwise empty queue so a
+        // complex single part cannot deadlock waiting for impossible capacity.
+        while (!previews.empty() && (previews.size() >= 8
+                || queuedBytes + preview->estimatedBytes > byteLimit)) {
+            if (canceled || TaskProgress::isAbortRequested(progress))
+                return false;
+            changed.wait_for(lock, std::chrono::milliseconds(20));
+        }
+        if (canceled || TaskProgress::isAbortRequested(progress))
+            return false;
+        queuedBytes += preview->estimatedBytes;
+        peakQueuedBytes = std::max(peakQueuedBytes, queuedBytes);
+        previews.push_back(std::move(preview));
+        return true;
+    }
+
+    PreviewPtr takePreview() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (previews.empty())
+            return {};
+        PreviewPtr result = std::move(previews.front());
+        previews.pop_front();
+        queuedBytes -= result->estimatedBytes;
+        changed.notify_all();
+        return result;
+    }
+
+    void discardPreviews() {
+        std::lock_guard<std::mutex> lock(mutex);
+        previews.clear();
+        queuedBytes = 0;
+        changed.notify_all();
+    }
+};
+
+std::uint64_t processPeakMemory()
+{
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        return counters.PeakWorkingSetSize;
+#else
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#ifdef __APPLE__
+        return usage.ru_maxrss;
+#else
+        return std::uint64_t(usage.ru_maxrss) * 1024;
+#endif
+    }
+#endif
+    return 0;
+}
+
+class LoadingController : public QObject {
+public:
+    LoadingController(IAppContext* context, const DocumentPtr& doc, const FilePath& path)
+        : QObject(context), m_context(context), m_document(doc), m_path(path),
+          m_session(std::make_shared<LoadingSession>())
+    {
+        ++activeLoadCount;
+        m_document->setLoading(true);
+        const auto properties = AppModule::get()->properties();
+        m_progressive = properties->progressiveLoading && !environmentOff("MAYO_PROGRESSIVE_LOADING");
+        m_cacheEnabled = m_progressive && properties->previewCache && !environmentOff("MAYO_PREVIEW_CACHE");
+        m_guiDoc = context->guiApp()->findGuiDocument(doc);
+        if (m_progressive)
+            m_guiDoc->beginProgressiveLoading();
+
+        for (WidgetGuiDocument* widget : context->widgetMain()->findChildren<WidgetGuiDocument*>()) {
+            if (widget->documentIdentifier() != doc->identifier())
+                continue;
+            m_viewWidget = widget->view()->widget();
+            m_banner = new QLabel(m_viewWidget);
+            m_banner->setAttribute(Qt::WA_TransparentForMouseEvents);
+            m_banner->setStyleSheet("QLabel { color: white; background: rgba(30,34,40,210); padding: 7px; border-radius: 4px; }");
+            m_banner->move(12, 12);
+            this->setBanner(loadingTr("Loading model... You can rotate and zoom as parts appear."));
+            m_connections.add(widget->view()->signalFrameRendered.connectSlot([this] {
+                if (m_finished)
+                    return;
+                if (m_firstFrameMs < 0. && (m_guiDoc->previewDisplayedCount() > 0
+                        || m_guiDoc->finalMappedCount() > 0
+                        || (m_exactPublicationStarted && !m_guiDoc->graphicsBoundingBox().IsVoid()))) {
+                    m_firstFrameMs = elapsedMs(m_session->start);
+                    m_previewBeforeWorkerDone = !m_session->workerDone.load();
+                }
+            }));
+            break;
+        }
+        m_connections.add(doc->signalCloseRequested.connectSlot([this] { this->cancel(); }));
+        QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit,
+                         this, [this] { this->cancel(); });
+
+        auto params = std::make_shared<FrozenParameters>();
+        const auto io = AppModule::get()->ioSystem();
+        params->format = io->probeFormat(path);
+        if (const auto factory = io->findFactoryReader(params->format))
+            params->reader = factory->createProperties(params->format, nullptr);
+        if (params->reader) {
+            const auto source = AppModule::get()->ioParametersProvider()->findReaderParameters(params->format);
+            PropertyValueConversion conversion;
+            if (source) {
+                for (Property* to : params->reader->properties()) {
+                    for (const Property* from : source->properties()) {
+                        if (to->name().key == from->name().key)
+                            conversion.fromVariant(to, conversion.toVariant(*from));
+                    }
+                }
+            }
+        }
+        const BRepMeshingOptions meshing = properties->meshingOptions();
+        const QByteArray fingerprintParameters = parameterFingerprint(*params, meshing,
+            context->guiApp()->application()->autoExpandCompoundToAssembly());
+        const auto session = m_session;
+        const bool progressive = m_progressive;
+        const bool cacheEnabled = m_cacheEnabled && params->format == IO::Format_STEP;
+        m_taskId = context->taskMgr()->newTask([=](TaskProgress* progress) {
+            const auto canceled = [=] { return session->canceled.load() || progress->isAbortRequested(); };
+            std::vector<PreviewPtr> cacheContents;
+            std::size_t cacheBytes = 0;
+            bool cacheAdmissible = cacheEnabled;
+            QString cacheKey;
+            bool selfContained = false;
+            try {
+                if (cacheEnabled) {
+                    progress->setStep("Checking preview cache");
+                    const auto start = Clock::now();
+                    cacheKey = sourceFingerprint(path, fingerprintParameters, canceled);
+                    session->sourceHashMs = elapsedMs(start);
+                    const auto readStart = Clock::now();
+                    if (!cacheKey.isEmpty()) {
+                        session->cacheHit = PreviewCache().load(cacheKey,
+                            [&](PreviewPtr p) {
+                                if (!session->enqueue(p, progress))
+                                    return false;
+                                ++session->products;
+                                session->triangles += p->triangleCount;
+                                session->instances += p->instances.size();
+                                return true;
+                            }, canceled);
+                    }
+                    session->cacheReadMs = elapsedMs(readStart);
+                }
+                if (!canceled()) {
+                    session->success = io->importInDocument(IO::System::ArgsImport()
+                        .setTargetDocument(doc)
+                        .setFilepath(path)
+                        .setParametersProvider(params.get())
+                        .setMessenger(AppModule::get())
+                        .setTaskProgress(progress)
+                        .setStageFinished([=](IO::System::ImportStage stage, double ms) {
+                            session->stageMs[std::size_t(stage)] += ms;
+                        })
+                        .setTransferCompleted([&](const NCollection_Sequence<TDF_Label>& labels, const IO::Reader& reader) {
+                            selfContained = reader.isSelfContained();
+                            Bnd_Box bounds;
+                            for (const TDF_Label& label : labels) {
+                                if (XCaf::isShape(label))
+                                    bounds.Add(ProgressiveMesh::finiteBounds(XCaf::shape(label)));
+                            }
+                            std::lock_guard<std::mutex> lock(session->mutex);
+                            session->bounds = bounds;
+                            session->boundsReady = true;
+                        })
+                        .setEntityPostProcess([&](TDF_Label label, TaskProgress* subProgress) {
+                            if (!progressive || session->cacheHit) {
+                                BRepMeshingUtils::compute(label, meshing, subProgress);
+                                return;
+                            }
+                            const auto result = ProgressiveMesh::compute(label, meshing, subProgress,
+                                [&](MeshPreview&& preview) {
+                                    preview.productId = ++session->products;
+                                    preview.rootBounds = session->bounds;
+                                    session->triangles += preview.triangleCount;
+                                    session->instances += preview.instances.size();
+                                    auto packet = std::make_shared<const MeshPreview>(std::move(preview));
+                                    if (cacheAdmissible && !cacheKey.isEmpty()) {
+                                        cacheBytes += packet->estimatedBytes;
+                                        if (cacheBytes <= std::size_t(PreviewCache::MaxFileBytes))
+                                            cacheContents.push_back(packet);
+                                        else {
+                                            cacheAdmissible = false;
+                                            cacheContents.clear();
+                                        }
+                                    }
+                                    return session->enqueue(std::move(packet), progress);
+                                }, canceled);
+                            if (result == ProgressiveMesh::Result::Aborted)
+                                session->cancel();
+                        })
+                        .setEntityPostProcessRequiredIf(&IO::formatProvidesBRep)
+                        .setEntityPostProcessInfoProgress(20, "Preparing parts for display")
+                        .setPublishEntities([=](const NCollection_Sequence<TDF_Label>& labels) {
+                            session->entities = labels;
+                        })
+                    );
+                }
+                if (session->success && selfContained && cacheAdmissible && !session->cacheHit
+                        && !cacheKey.isEmpty() && !cacheContents.empty() && !canceled()) {
+                    progress->setStep("Saving reusable preview");
+                    const auto writeStart = Clock::now();
+                    // A source edited while the import was running must not populate an old key.
+                    if (cacheKey == sourceFingerprint(path, fingerprintParameters, canceled))
+                        session->cacheSaved = PreviewCache().save(cacheKey, cacheContents, canceled);
+                    session->cacheWriteMs = elapsedMs(writeStart);
+                }
+            }
+            catch (const Standard_Failure& err) {
+                AppModule::get()->emitError(err.GetMessageString() ? err.GetMessageString() : "CAD import failed");
+                session->success = false;
+            }
+            catch (const std::exception& err) {
+                AppModule::get()->emitError(err.what());
+                session->success = false;
+            }
+            catch (...) {
+                AppModule::get()->emitError("Unexpected error while loading the model");
+                session->success = false;
+            }
+            if (canceled()) {
+                session->cancel();
+                session->success = false;
+            }
+            session->workerMs = elapsedMs(session->start);
+            // Release/acquire handoff: after this store, the worker no longer accesses
+            // the document, its model tree, preview bounds, or result statistics.
+            session->workerDone.store(true);
+        });
+        context->taskMgr()->setTitle(m_taskId, path.filename().u8string());
+        context->taskMgr()->setAllowsInteraction(m_taskId, true);
+        m_connections.add(context->taskMgr()->signalAbortRequested.connectSlot([this](TaskId id) {
+            if (id == m_taskId)
+                this->cancel(false);
+        }));
+        context->taskMgr()->run(m_taskId, TaskAutoDestroy::Off);
+        m_timer = new QTimer(this);
+        m_timer->setInterval(16);
+        QObject::connect(m_timer, &QTimer::timeout, this, [this] { this->tick(); });
+        m_timer->start();
+        context->updateControlsEnabledStatus();
+    }
+
+    ~LoadingController() override {
+        m_session->cancel();
+        delete m_banner;
+    }
+
+private:
+    void setBanner(const QString& text) {
+        if (m_banner) {
+            m_banner->setText(text);
+            m_banner->adjustSize();
+            m_banner->show();
+            m_banner->raise();
+        }
+    }
+
+    void cancel(bool notifyTask = true) {
+        if (m_finished)
+            return;
+        m_session->cancel();
+        this->setBanner(loadingTr("Canceling... Waiting for the current CAD operation to finish."));
+        if (notifyTask)
+            m_context->taskMgr()->requestAbort(m_taskId);
+    }
+
+    void tick() {
+        if (m_finished)
+            return;
+        try {
+            this->tickImpl();
+        }
+        catch (const Standard_Failure& err) {
+            AppModule::get()->emitError(err.GetMessageString() ? err.GetMessageString() : "Model display failed");
+            m_displayFailed = true;
+            this->cancel();
+        }
+        catch (const std::exception& err) {
+            AppModule::get()->emitError(err.what());
+            m_displayFailed = true;
+            this->cancel();
+        }
+    }
+
+    void tickImpl() {
+        const auto uiStart = Clock::now();
+        const bool workerDone = m_session->workerDone.load()
+                && m_context->taskMgr()->waitForDone(m_taskId, 0);
+        if (m_session->canceled) {
+            m_session->discardPreviews();
+            if (workerDone) {
+                m_guiDoc->cancelProgressiveLoading();
+                this->finish(false);
+            }
+            return;
+        }
+
+        if (!m_boundsApplied) {
+            std::lock_guard<std::mutex> lock(m_session->mutex);
+            if (m_session->boundsReady) {
+                m_guiDoc->setProgressiveViewBounds(m_session->bounds);
+                m_boundsApplied = true;
+            }
+        }
+
+        if (workerDone && !m_exactPublished) {
+            if (!m_session->success) {
+                m_guiDoc->cancelProgressiveLoading();
+                this->finish(false);
+                return;
+            }
+            m_session->discardPreviews();
+            const auto publishStart = Clock::now();
+            m_exactPublicationStarted = true;
+            m_document->addEntityTreeNodeSequence(m_session->entities);
+            m_treePublishMs += elapsedMs(publishStart);
+            m_exactPublished = true;
+            if (m_progressive)
+                m_guiDoc->endProgressiveLoading();
+            this->setBanner(loadingTr("Preparing exact model... Rotation and zoom remain available."));
+        }
+        if (m_progressive && !workerDone) {
+            const size_t initialCount = m_guiDoc->previewDisplayedCount();
+            // Drain several cheap products in a frame, rather than artificially limiting
+            // large assemblies to one product every 16 ms. Only one product may be queued
+            // in the GUI at once, keeping the worker's memory backpressure effective.
+            for (size_t batches = 0; batches < 32 && elapsedMs(uiStart) < 8.; ++batches) {
+                if (!m_guiDoc->hasPendingMappings()) {
+                    auto preview = m_session->takePreview();
+                    if (!preview)
+                        break;
+                    if (!m_boundsApplied && !preview->rootBounds.IsVoid())
+                        m_guiDoc->setProgressiveViewBounds(preview->rootBounds);
+                    m_guiDoc->addMeshPreview(std::move(preview));
+                }
+                const size_t displayed = m_guiDoc->previewDisplayedCount() - initialCount;
+                if (displayed >= 32)
+                    break;
+                m_guiDoc->processPendingMappings(std::max(0., 8. - elapsedMs(uiStart)), 32 - displayed);
+                if (m_guiDoc->hasPendingMappings())
+                    break;
+            }
+        }
+        else if (m_progressive && elapsedMs(uiStart) < 8.) {
+            m_guiDoc->processPendingMappings(8. - elapsedMs(uiStart), 32);
+        }
+        const double uiMs = elapsedMs(uiStart);
+        m_presentationCpuMs += uiMs;
+        m_maxUiBatchMs = std::max(m_maxUiBatchMs, uiMs);
+
+        if (m_exactPublished && !m_guiDoc->isProgressiveLoading()) {
+            bool hierarchyPending = false;
+            for (const WidgetModelTree* tree : m_context->widgetMain()->findChildren<WidgetModelTree*>()) {
+                if (tree->hasPopulationFailed(m_document->identifier())) {
+                    m_displayFailed = true;
+                    this->cancel();
+                    return;
+                }
+                hierarchyPending = hierarchyPending || tree->hasPendingPopulation(m_document->identifier());
+            }
+            if (hierarchyPending)
+                return;
+
+            if (m_readyAt < 0.) {
+                m_readyAt = elapsedMs(m_session->start);
+                // Allow the scheduled paint event to report an actual rendered frame.
+                m_guiDoc->graphicsScene()->redraw();
+                return;
+            }
+            if (m_firstFrameMs >= 0. || !m_viewWidget || !m_viewWidget->isVisible()
+                    || elapsedMs(m_session->start) - m_readyAt > 1000.)
+                this->finish(true);
+        }
+    }
+
+    void writeReport(bool ok) {
+        QJsonObject json;
+        json["schema"] = 1;
+        json["file"] = filepathTo<QString>(m_path);
+        json["status"] = ok ? "complete" : (m_session->canceled && !m_displayFailed ? "canceled" : "failed");
+        json["occt_version"] = OCC_VERSION_COMPLETE;
+        json["progressive"] = m_progressive;
+        json["preview_cache_hit"] = m_session->cacheHit;
+        json["preview_cache_saved"] = m_session->cacheSaved;
+        json["read_ms"] = m_session->stageMs[0];
+        json["transfer_ms"] = m_session->stageMs[1];
+        json["mesh_ms"] = m_session->stageMs[2];
+        json["mesh_preview_prepare_ms"] = m_session->stageMs[2];
+        json["source_hash_ms"] = m_session->sourceHashMs;
+        json["cache_read_ms"] = m_session->cacheReadMs;
+        json["cache_write_ms"] = m_session->cacheWriteMs;
+        json["worker_complete_ms"] = m_session->workerMs;
+        json["first_frame_ms"] = m_firstFrameMs >= 0. ? QJsonValue(m_firstFrameMs) : QJsonValue(QJsonValue::Null);
+        json["preview_before_worker_complete"] = m_previewBeforeWorkerDone;
+        json["ready_ms"] = m_readyAt >= 0. ? QJsonValue(m_readyAt) : QJsonValue(QJsonValue::Null);
+        json["presentation_cpu_ms"] = m_presentationCpuMs;
+        json["tree_publish_ms"] = m_treePublishMs;
+        json["max_ui_batch_ms"] = m_maxUiBatchMs;
+        json["total_ms"] = elapsedMs(m_session->start);
+        json["preview_products"] = double(m_session->products);
+        json["preview_instances"] = double(m_guiDoc->previewDisplayedCount());
+        json["exact_instances"] = double(m_guiDoc->finalMappedCount());
+        json["preview_triangles"] = double(m_session->triangles);
+        json["peak_queued_preview_bytes"] = double(m_session->peakQueuedBytes);
+        json["process_peak_memory_bytes"] = double(processPeakMemory());
+
+        QString path = qEnvironmentVariable("MAYO_LOADING_REPORT");
+        if (path.isEmpty()) {
+            const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
+                    + "/loading-reports";
+            QDir().mkpath(dir);
+            path = dir + "/latest-loading.json";
+        }
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QSaveFile out(path);
+        if (out.open(QIODevice::WriteOnly)) {
+            out.write(QJsonDocument(json).toJson(QJsonDocument::Indented));
+            if (out.commit())
+                AppModule::get()->emitInfo("Loading report: " + path.toStdString());
+        }
+    }
+
+    void finish(bool ok) {
+        m_finished = true;
+        m_timer->stop();
+        this->writeReport(ok);
+        m_session->discardPreviews();
+        m_context->taskMgr()->destroy(m_taskId);
+        m_document->setLoading(false);
+        if (!ok)
+            m_context->guiApp()->application()->closeDocument(m_document);
+        if (m_banner)
+            m_banner->hide();
+        m_context->updateControlsEnabledStatus();
+        anyLoadFailed = anyLoadFailed || !ok;
+        --activeLoadCount;
+        if (activeLoadCount == 0 && qEnvironmentVariableIntValue("MAYO_QUIT_AFTER_LOAD") != 0) {
+            const int result = anyLoadFailed ? 1 : 0;
+            QTimer::singleShot(0, QCoreApplication::instance(), [result] { QCoreApplication::exit(result); });
+        }
+        this->deleteLater();
+    }
+
+    IAppContext* m_context = nullptr;
+    DocumentPtr m_document;
+    FilePath m_path;
+    std::shared_ptr<LoadingSession> m_session;
+    GuiDocument* m_guiDoc = nullptr;
+    QTimer* m_timer = nullptr;
+    QPointer<QWidget> m_viewWidget;
+    QPointer<QLabel> m_banner;
+    TaskId m_taskId = TaskId_null;
+    bool m_progressive = true;
+    bool m_cacheEnabled = true;
+    bool m_exactPublicationStarted = false;
+    bool m_exactPublished = false;
+    bool m_boundsApplied = false;
+    bool m_finished = false;
+    bool m_displayFailed = false;
+    bool m_previewBeforeWorkerDone = false;
+    double m_firstFrameMs = -1.;
+    double m_readyAt = -1.;
+    double m_presentationCpuMs = 0.;
+    double m_treePublishMs = 0.;
+    double m_maxUiBatchMs = 0.;
+    ScopedSignalConnections<> m_connections;
+};
+
+} // namespace
+
+void ProgressiveLoader::start(IAppContext* context, const DocumentPtr& document, const FilePath& filepath)
+{
+    new LoadingController(context, document, filepath);
+}
+
+} // namespace Mayo

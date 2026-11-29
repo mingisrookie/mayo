@@ -12,11 +12,13 @@
 #include "../base/cpp_utils.h"
 #include "../base/document.h"
 #include "../base/math_utils.h"
+#include "../base/mesh_preview.h"
 #include "../base/tkernel_utils.h"
 #include "../graphics/graphics_utils.h"
 #include "../gui/gui_application.h"
 
 #include <AIS_ConnectedInteractive.hxx>
+#include <AIS_ColoredShape.hxx>
 #include <AIS_ViewCube.hxx>
 #include <AIS_Trihedron.hxx>
 #include <Geom_Axis2Placement.hxx>
@@ -25,6 +27,9 @@
 
 #include <gsl/util>
 #include <cmath>
+#include <chrono>
+#include <deque>
+#include <utility>
 
 namespace Mayo {
 
@@ -89,7 +94,89 @@ static gp_Dir findClosestUpDirection(const OccHandle<Graphic3d_Camera>& camera, 
     return upBest;
 }
 
+static bool isFiniteBox(const Bnd_Box& box)
+{
+    if (box.IsVoid() || box.IsOpen())
+        return false;
+
+    double xmin, ymin, zmin, xmax, ymax, zmax;
+    box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+    for (double value : { xmin, ymin, zmin, xmax, ymax, zmax }) {
+        if (!std::isfinite(value) || Precision::IsInfinite(value))
+            return false;
+    }
+
+    return true;
+}
+
+static GraphicsObjectPtr createMeshPreviewProduct(
+        const MeshPreview& preview, const std::optional<Quantity_ColorRGBA>& instanceColor = {})
+{
+    auto object = makeOccHandle<AIS_ColoredShape>(preview.shape);
+    object->SetDisplayMode(AIS_Shaded);
+    object->SetMaterial(Graphic3d_NOM_PLASTER);
+    object->Attributes()->SetAutoTriangulation(false);
+    object->Attributes()->SetFaceBoundaryDraw(false);
+    const auto& color = instanceColor ? instanceColor : preview.color;
+    if (color) {
+        object->SetColor(color->GetRGB());
+        object->SetTransparency(1. - color->Alpha());
+    }
+
+    for (const MeshPreview::FaceStyle& style : preview.faceStyles) {
+        object->SetCustomColor(style.face, style.color.GetRGB());
+        object->SetCustomTransparency(style.face, 1. - style.color.Alpha());
+    }
+
+    // Exact objects arrive over the same triangles. Offset the temporary fill very slightly
+    // to avoid z-fighting while the final mapping is being assembled in separate UI ticks.
+    object->SetPolygonOffsets(Aspect_POM_Fill, 1.f, 1.f);
+    return object;
+}
+
+// A resumable depth-first traversal avoids constructing a second complete array of leaf nodes.
+static TreeNodeId nextTreeNode(TreeNodeId id, TreeNodeId root, const Tree<TDF_Label>& tree)
+{
+    if (const TreeNodeId child = tree.nodeChildFirst(id))
+        return child;
+
+    while (id != 0 && id != root) {
+        if (const TreeNodeId sibling = tree.nodeSiblingNext(id))
+            return sibling;
+
+        id = tree.nodeParent(id);
+    }
+
+    return 0;
+}
+
 } // namespace Internal
+
+struct GuiDocument::ProgressiveLoadingData {
+    struct PreviewBatch {
+        std::shared_ptr<const MeshPreview> snapshot;
+        GraphicsObjectPtr product;
+        size_t nextInstance = 0;
+    };
+    struct EntityMapping {
+        TreeNodeId root = 0;
+        TreeNodeId nextNode = 0;
+    };
+
+    bool active = true;
+    bool finishing = false;
+    bool cameraFitted = false;
+    Bnd_Box viewBounds;
+    Bnd_Box previewBounds;
+    std::deque<PreviewBatch> previews;
+    std::deque<EntityMapping> mappings;
+    std::vector<GraphicsObjectPtr> previewObjects;
+    std::vector<GraphicsObjectPtr> finalObjects;
+    std::unordered_map<TDF_Label, GraphicsObjectPtr> products;
+    size_t nextSelectionObject = 0;
+    size_t displayedPreviews = 0;
+    size_t mappedFinalObjects = 0;
+};
 
 GuiDocument::GuiDocument(const DocumentPtr& doc, GuiApplication* guiApp)
     : m_guiApp(guiApp),
@@ -143,6 +230,10 @@ Bnd_Box GuiDocument::graphicsBoundingBox(GraphicsBoundingBoxFlags flags) const
         return m_gfxBoundingBox;
 
     Bnd_Box bndBox;
+    // The original document is deliberately unpublished while its worker is busy. Only these
+    // detached preview bounds may be used during that phase (including explicit Fit All).
+    if (this->isProgressiveLoading())
+        BndUtils::add(&bndBox, m_progressive->previewBounds);
 
     auto fnIsVisibleTreeNode = [=](TreeNodeId nodeId) {
         return (flags & OnlyVisibleGraphics) == 0 || this->nodeVisibleState(nodeId) == CheckState::On;
@@ -184,6 +275,259 @@ Bnd_Box GuiDocument::graphicsBoundingBox(GraphicsBoundingBoxFlags flags) const
     }
 
     return bndBox;
+}
+
+void GuiDocument::beginProgressiveLoading()
+{
+    this->cancelProgressiveLoading();
+    m_progressive = std::make_unique<ProgressiveLoadingData>();
+}
+
+bool GuiDocument::isProgressiveLoading() const
+{
+    return m_progressive && m_progressive->active;
+}
+
+void GuiDocument::addMeshPreview(std::shared_ptr<const MeshPreview> preview)
+{
+    if (!this->isProgressiveLoading() || m_progressive->finishing
+        || !preview || preview->shape.IsNull() || preview->instances.empty())
+    {
+        return;
+    }
+
+    m_progressive->previews.push_back({ std::move(preview), {}, 0 });
+}
+
+void GuiDocument::setProgressiveViewBounds(const Bnd_Box& bounds)
+{
+    if (this->isProgressiveLoading() && !m_progressive->cameraFitted && Internal::isFiniteBox(bounds))
+        m_progressive->viewBounds = bounds;
+}
+
+bool GuiDocument::hasPendingMappings() const
+{
+    if (!this->isProgressiveLoading())
+        return false;
+
+    const auto& loading = *m_progressive;
+    return !loading.previews.empty() || !loading.mappings.empty()
+            || (loading.finishing && (!loading.previewObjects.empty()
+                || loading.nextSelectionObject < loading.finalObjects.size()));
+}
+
+void GuiDocument::endProgressiveLoading()
+{
+    if (this->isProgressiveLoading()) {
+        m_progressive->finishing = true;
+        if (!this->hasPendingMappings())
+            m_progressive->active = false;
+    }
+}
+
+void GuiDocument::cancelProgressiveLoading()
+{
+    if (!this->isProgressiveLoading())
+        return;
+
+    // Cancellation is used when the owning document closes. Do not walk its XDE/model tree:
+    // the worker can still own it until the controller has joined the task.
+    // Retire the session before invoking OCCT. A failed presentation/context cleanup must not
+    // leave the controller endlessly retrying the same preview on every timer tick.
+    auto previewObjects = std::move(m_progressive->previewObjects);
+    m_progressive->active = false;
+    m_progressive->previews.clear();
+    m_progressive->mappings.clear();
+    m_progressive->products.clear();
+    m_progressive->finalObjects.clear();
+    m_progressive->previewBounds.SetVoid();
+    for (const GraphicsObjectPtr& object : previewObjects) {
+        try {
+            m_gfxScene.eraseObject(object);
+        }
+        catch (...) {
+            // The document is closing; its graphics scene also owns these presentations and
+            // will release any object the failing context could not remove individually.
+        }
+    }
+
+    this->recomputeGraphicsBoundingBox();
+    try {
+        m_gfxScene.redraw();
+    }
+    catch (...) {
+        // A canceled view must not prevent its document/controller from being closed.
+    }
+}
+
+size_t GuiDocument::previewDisplayedCount() const
+{
+    return m_progressive ? m_progressive->displayedPreviews : 0;
+}
+
+size_t GuiDocument::finalMappedCount() const
+{
+    return m_progressive ? m_progressive->mappedFinalObjects : 0;
+}
+
+void GuiDocument::updateProgressiveView()
+{
+    auto& loading = *m_progressive;
+    if (!loading.cameraFitted) {
+        const Bnd_Box& bounds = Internal::isFiniteBox(loading.viewBounds)
+                ? loading.viewBounds : m_gfxBoundingBox;
+        if (Internal::isFiniteBox(bounds)) {
+            GraphicsUtils::V3dView_fitAll(m_v3dView, bounds);
+            loading.cameraFitted = true;
+        }
+    }
+}
+
+void GuiDocument::recomputeGraphicsBoundingBox()
+{
+    m_gfxBoundingBox.SetVoid();
+    if (this->isProgressiveLoading())
+        BndUtils::add(&m_gfxBoundingBox, m_progressive->previewBounds);
+
+    for (const GraphicsEntity& entity : m_vecGraphicsEntity)
+        BndUtils::add(&m_gfxBoundingBox, entity.bndBox);
+}
+
+bool GuiDocument::processPendingMappings(double timeBudgetMs, size_t objectLimit)
+{
+    if (!this->isProgressiveLoading() || objectLimit == 0)
+        return false;
+
+    auto& loading = *m_progressive;
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    auto elapsedMs = [&] {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    bool changed = false;
+    size_t objectCount = 0;
+    size_t nodeCount = 0;
+    // An individual OCCT presentation cannot be preempted. The budget is checked between
+    // objects/nodes; complex single parts can exceed it, but no entire assembly loop can.
+    while (objectCount < objectLimit && nodeCount < 4096
+           && (nodeCount == 0 || elapsedMs() < std::max(0., timeBudgetMs)))
+    {
+        ++nodeCount;
+        if (!loading.previews.empty() && !loading.finishing) {
+            auto& batch = loading.previews.front();
+            const MeshPreview& preview = *batch.snapshot;
+            const auto& instance = preview.instances[batch.nextInstance++];
+            if (!batch.product)
+                batch.product = Internal::createMeshPreviewProduct(preview);
+
+            GraphicsObjectPtr product = instance.color
+                    ? Internal::createMeshPreviewProduct(preview, instance.color) : batch.product;
+            GraphicsObjectPtr object = GraphicsUtils::AisObject_createConnected(product, instance.location);
+            object->SetDisplayMode(AIS_Shaded);
+            object->Attributes()->SetAutoTriangulation(false);
+            m_gfxScene.addObject(object, GraphicsScene::AddObjectDisableSelectionMode);
+            const Bnd_Box bounds = GraphicsUtils::AisObject_boundingBox(object);
+            if (Internal::isFiniteBox(bounds)) {
+                BndUtils::add(&loading.previewBounds, bounds);
+                BndUtils::add(&m_gfxBoundingBox, bounds);
+            }
+
+            loading.previewObjects.push_back(object);
+            ++loading.displayedPreviews;
+            ++objectCount;
+            changed = true;
+            if (batch.nextInstance == preview.instances.size())
+                loading.previews.pop_front();
+        }
+        else if (!loading.mappings.empty()) {
+            auto& mapping = loading.mappings.front();
+            const TreeNodeId node = mapping.nextNode;
+            const auto& tree = m_document->modelTree();
+            GraphicsEntity* entity = this->findGraphicsEntity(mapping.root);
+            if (!entity || tree.nodeData(node).IsNull()) {
+                loading.mappings.pop_front();
+                continue;
+            }
+
+            m_mapTreeNodeCheckState.try_emplace(node, this->nodeVisibleState(node));
+            if (tree.nodeIsLeaf(node)) {
+                const TDF_Label label = tree.nodeData(node);
+                GraphicsObjectPtr product = CppUtils::findValue(label, loading.products);
+                if (!product) {
+                    product = m_guiApp->createGraphicsObject(label);
+                    if (product)
+                        loading.products.emplace(label, product);
+                }
+
+                const size_t previousSize = entity->vecObject.size();
+                if (product)
+                    this->mapLeafTreeNode(node, product, entity);
+
+                if (entity->vecObject.size() != previousSize) {
+                    auto& object = entity->vecObject.back();
+                    m_gfxScene.addObject(object.ptr, GraphicsScene::AddObjectDisableSelectionMode);
+                    auto driver = GraphicsObjectDriver::get(object.ptr);
+                    if (driver)
+                        driver->applyDisplayMode(object.ptr, this->activeDisplayMode(driver));
+
+                    object.bndBox = GraphicsUtils::AisObject_boundingBox(object.ptr);
+                    object.trsfOriginal = m_gfxScene.objectTransformation(object.ptr);
+                    BndUtils::add(&entity->bndBox, object.bndBox);
+                    BndUtils::add(&m_gfxBoundingBox, object.bndBox);
+                    if (this->nodeVisibleState(node) == CheckState::Off)
+                        m_gfxScene.setObjectVisible(object.ptr, false);
+
+                    loading.finalObjects.push_back(object.ptr);
+                    ++loading.mappedFinalObjects;
+                    ++objectCount;
+                    changed = true;
+                }
+            }
+
+            mapping.nextNode = Internal::nextTreeNode(node, mapping.root, tree);
+            if (mapping.nextNode == 0)
+                loading.mappings.pop_front();
+        }
+        else if (loading.finishing && !loading.previews.empty()) {
+            // Final geometry is ready. Discard unused previews one at a time instead of
+            // creating a temporary presentation which would immediately be removed again.
+            loading.previews.pop_front();
+            ++objectCount;
+        }
+        else if (loading.finishing && !loading.previewObjects.empty()) {
+            m_gfxScene.eraseObject(loading.previewObjects.back());
+            loading.previewObjects.pop_back();
+            ++objectCount;
+            changed = true;
+        }
+        else if (loading.finishing && loading.nextSelectionObject < loading.finalObjects.size()) {
+            const auto& object = loading.finalObjects[loading.nextSelectionObject++];
+            if (object)
+                m_gfxScene.activateObjectSelection(object, 0);
+            ++objectCount;
+        }
+        else {
+            break;
+        }
+    }
+
+    if (changed) {
+        this->updateProgressiveView();
+        this->signalGraphicsBoundingBoxChanged.send(m_gfxBoundingBox);
+        m_gfxScene.redraw();
+    }
+
+    if (loading.finishing && !this->hasPendingMappings()) {
+        loading.active = false;
+        loading.previewBounds.SetVoid();
+        loading.products.clear();
+        loading.finalObjects.clear();
+        this->recomputeGraphicsBoundingBox();
+        this->signalGraphicsBoundingBoxChanged.send(m_gfxBoundingBox);
+        m_gfxScene.redraw();
+    }
+
+    return changed;
 }
 
 void GuiDocument::setDevicePixelRatio(double ratio)
@@ -306,12 +650,36 @@ void GuiDocument::setActiveDisplayMode(const GraphicsObjectDriverPtr& driver, in
 CheckState GuiDocument::nodeVisibleState(TreeNodeId nodeId) const
 {
     auto itFound = m_mapTreeNodeCheckState.find(nodeId);
-    return itFound != m_mapTreeNodeCheckState.cend() ? itFound->second : CheckState::Off;
+    if (itFound != m_mapTreeNodeCheckState.cend())
+        return itFound->second;
+
+    // Newly published tree nodes are visible by default even before their graphics are mapped.
+    // A hidden ancestor remains authoritative for leaves which arrive in a later timer tick.
+    if (this->isProgressiveLoading()) {
+        const auto& tree = m_document->modelTree();
+        if (!tree.nodeData(nodeId).IsNull() && this->findGraphicsEntity(tree.nodeRoot(nodeId))) {
+            for (TreeNodeId parent = tree.nodeParent(nodeId); parent != 0; parent = tree.nodeParent(parent)) {
+                auto itParent = m_mapTreeNodeCheckState.find(parent);
+                if (itParent != m_mapTreeNodeCheckState.end() && itParent->second == CheckState::Off)
+                    return CheckState::Off;
+            }
+
+            return CheckState::On;
+        }
+    }
+
+    return CheckState::Off;
 }
 
 void GuiDocument::setNodeVisible(TreeNodeId nodeId, bool on)
 {
     auto itNode = m_mapTreeNodeCheckState.find(nodeId);
+    if (itNode == m_mapTreeNodeCheckState.end() && this->isProgressiveLoading()
+        && !m_document->modelTree().nodeData(nodeId).IsNull())
+    {
+        itNode = m_mapTreeNodeCheckState.emplace(nodeId, this->nodeVisibleState(nodeId)).first;
+    }
+
     if (itNode == m_mapTreeNodeCheckState.end())
         return; // Error: unknown tree node
 
@@ -570,6 +938,18 @@ void GuiDocument::setDefaultGradientBackground(const GradientBackground& gradien
 
 void GuiDocument::onDocumentEntityAdded(TreeNodeId entityTreeNodeId)
 {
+    if (this->isProgressiveLoading()) {
+        if (this->findGraphicsEntity(entityTreeNodeId))
+            return;
+
+        GraphicsEntity entity;
+        entity.treeNodeId = entityTreeNodeId;
+        m_vecGraphicsEntity.push_back(std::move(entity));
+        m_mapTreeNodeCheckState.try_emplace(entityTreeNodeId, CheckState::On);
+        m_progressive->mappings.push_back({ entityTreeNodeId, entityTreeNodeId });
+        return;
+    }
+
     this->mapEntity(entityTreeNodeId);
     BndUtils::add(&m_gfxBoundingBox, m_vecGraphicsEntity.back().bndBox);
     GraphicsUtils::V3dView_fitAll(m_v3dView, this->graphicsBoundingBox(OnlySelectedGraphics | OnlyVisibleGraphics));
@@ -578,11 +958,27 @@ void GuiDocument::onDocumentEntityAdded(TreeNodeId entityTreeNodeId)
 
 void GuiDocument::onDocumentEntityAboutToBeDestroyed(TreeNodeId entityTreeNodeId)
 {
+    if (this->isProgressiveLoading()) {
+        auto& mappings = m_progressive->mappings;
+        mappings.erase(std::remove_if(mappings.begin(), mappings.end(), [=](const auto& mapping) {
+            return mapping.root == entityTreeNodeId;
+        }), mappings.end());
+        // Drop references to already mapped objects before their AIS context registration is
+        // removed, so the completion pass cannot reactivate a destroyed entity.
+        if (const auto* entity = this->findGraphicsEntity(entityTreeNodeId)) {
+            auto& objects = m_progressive->finalObjects;
+            for (const auto& object : entity->vecObject) {
+                for (auto& pendingObject : objects) {
+                    if (pendingObject == object.ptr)
+                        pendingObject.Nullify();
+                }
+            }
+        }
+    }
+
     this->unmapEntity(entityTreeNodeId);
     // Recompute bounding box
-    m_gfxBoundingBox.SetVoid();
-    for (const GraphicsEntity& gfxEntity : m_vecGraphicsEntity)
-        BndUtils::add(&m_gfxBoundingBox, gfxEntity.bndBox);
+    this->recomputeGraphicsBoundingBox();
 
     this->signalGraphicsBoundingBoxChanged.send(m_gfxBoundingBox);
 }
@@ -749,6 +1145,11 @@ const GuiDocument::GraphicsEntity* GuiDocument::findGraphicsEntity(TreeNodeId en
         [=](const GraphicsEntity& item) { return item.treeNodeId == entityTreeNodeId; }
     );
     return itFound != m_vecGraphicsEntity.cend() ? &(*itFound) : nullptr;
+}
+
+GuiDocument::GraphicsEntity* GuiDocument::findGraphicsEntity(TreeNodeId entityTreeNodeId)
+{
+    return const_cast<GraphicsEntity*>(std::as_const(*this).findGraphicsEntity(entityTreeNodeId));
 }
 
 void GuiDocument::applyExplodingFactor(const GraphicsEntity& entity, double t)

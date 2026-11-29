@@ -6,6 +6,7 @@
 #pragma once
 
 #include "../base/quantity.h"
+#include "../base/occ_brep_mesh_parameters.h"
 
 class TopoDS_Shape;
 class TDF_Label;
@@ -69,6 +70,17 @@ struct BRepMeshingUtils {
     // The estimate is based on the shape bounding box using the same heuristic as
     // OpenCascade Prs3d::GetDeflection()
     static QuantityLength chordalDeflectionEstimate(const TopoDS_Shape& shape);
+
+    // Freeze parameters against the complete reference shape before meshing its
+    // components. Otherwise predefined quality becomes much finer on small parts.
+    static OccBRepMeshParameters parameters(
+        const TopoDS_Shape& referenceShape, const BRepMeshingOptions& options
+    );
+
+    static void compute(
+        const TopoDS_Shape& shape, const OccBRepMeshParameters& parameters,
+        TaskProgress* progress = nullptr
+    );
 
     // Computes the mesh (triangulations) of the given shape
     static void compute(

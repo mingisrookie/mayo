@@ -17,6 +17,7 @@
 #include <Bnd_Box.hxx>
 #include <V3d_View.hxx>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +25,7 @@ namespace Mayo {
 
 class GuiApplication;
 class V3dViewCameraAnimation;
+struct MeshPreview;
 
 // Provides the link between Base::Document and graphical representations(called "graphics objects")
 class GuiDocument {
@@ -61,6 +63,22 @@ public:
 
     // Returns the bounding box of all graphics objects satisfying `flags`
     Bnd_Box graphicsBoundingBox(GraphicsBoundingBoxFlags flags = AllGraphics) const;
+
+    // Progressive loading is driven by the application's UI timer. Every method below must be
+    // called on the UI thread. Preview snapshots contain detached mesh topology only; the source
+    // document must not publish entity nodes until its worker has finished modifying the shapes.
+    void beginProgressiveLoading();
+    bool isProgressiveLoading() const;
+    void addMeshPreview(std::shared_ptr<const MeshPreview> preview);
+    void setProgressiveViewBounds(const Bnd_Box& bounds);
+    bool processPendingMappings(double timeBudgetMs = 8., size_t objectLimit = 32);
+    bool hasPendingMappings() const;
+    // Call after the source document's entity nodes have been published. Cleanup and selection
+    // activation remain budgeted work for processPendingMappings().
+    void endProgressiveLoading();
+    void cancelProgressiveLoading();
+    size_t previewDisplayedCount() const;
+    size_t finalMappedCount() const;
 
     // Gets/sets the ratio between physical pixels and device-independent pixels for the target window.
     // This value is dependent on the screen the window is on, and may have to be updated when the
@@ -182,6 +200,10 @@ private:
     void mapLeafTreeNode(TreeNodeId leafNodeId, GraphicsObjectPtr gfxProduct, GraphicsEntity* gfxEntity);
 
     const GraphicsEntity* findGraphicsEntity(TreeNodeId entityTreeNodeId) const;
+    GraphicsEntity* findGraphicsEntity(TreeNodeId entityTreeNodeId);
+
+    void updateProgressiveView();
+    void recomputeGraphicsBoundingBox();
 
     void applyExplodingFactor(const GraphicsEntity& entity, double t);
 
@@ -209,6 +231,9 @@ private:
     double m_explodingFactor = 0.;
 
     ScopedSignalConnections<> m_conns;
+
+    struct ProgressiveLoadingData;
+    std::unique_ptr<ProgressiveLoadingData> m_progressive;
 };
 
 } // namespace Mayo

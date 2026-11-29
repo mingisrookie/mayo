@@ -124,6 +124,18 @@ static CommandLineArguments processCommandLine()
     );
     cmdParser.addOption(cmdDebugLogs);
 
+    const QCommandLineOption cmdLoadingReport(
+        QStringList{ "loading-report" },
+        Main::tr("Write loading stage timings and first rendered frame to a JSON file"),
+        Main::tr("filepath")
+    );
+    const QCommandLineOption cmdQuitAfterLoad(
+        QStringList{ "quit-after-load" },
+        Main::tr("Exit after the requested models have finished loading (for benchmarks)")
+    );
+    cmdParser.addOption(cmdLoadingReport);
+    cmdParser.addOption(cmdQuitAfterLoad);
+
     const QCommandLineOption cmdSysInfo(
         QStringList{ "system-info" },
         Main::tr("Show detailed system information and quit")
@@ -137,6 +149,15 @@ static CommandLineArguments processCommandLine()
     );
 
     cmdParser.process(QCoreApplication::arguments());
+
+    if ((cmdParser.isSet(cmdQuitAfterLoad) || cmdParser.isSet(cmdLoadingReport))
+            && cmdParser.positionalArguments().size() != 1)
+        cmdParser.showHelp(1); // One file gives a single, unambiguous benchmark/report.
+
+    if (cmdParser.isSet(cmdLoadingReport))
+        qputenv("MAYO_LOADING_REPORT", cmdParser.value(cmdLoadingReport).toUtf8());
+    if (cmdParser.isSet(cmdQuitAfterLoad))
+        qputenv("MAYO_QUIT_AFTER_LOAD", "1");
 
     // Retrieve arguments
     args.themeName = "dark";

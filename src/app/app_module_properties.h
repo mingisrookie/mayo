@@ -73,6 +73,8 @@ public:
     PropertyEnum<ActionOnDocumentFileChange> actionOnDocumentFileChange{ this, textId("actionOnDocumentFileChange") };
     PropertyBool linkWithDocumentSelector{ this, textId("linkWithDocumentSelector") };
     PropertyBool forceOpenGlFallbackWidget{ this, textId("forceOpenGlFallbackWidget") };
+    PropertyBool progressiveLoading{ this, textId("progressiveLoading") };
+    PropertyBool previewCache{ this, textId("previewCache") };
     PropertyAppUiState appUiState{ this, textId("appUiState") };
     // Meshing
     PropertyEnum<BRepMeshingOptions::Quality> meshingQuality{ this, textId("meshingQuality") };

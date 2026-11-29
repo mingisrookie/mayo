@@ -29,6 +29,7 @@ private:
     void onTaskProgress(TaskId taskId, double percent);
     void onTaskProgressStep(TaskId taskId, std::string_view name);
     void interruptTask();
+    void updateWindowModality();
 
     class Ui_DialogTaskManager* m_ui = nullptr;
     TaskManager* m_taskMgr = nullptr;

@@ -31,6 +31,10 @@ public:
     virtual QTreeWidgetItem* createTreeItem(const DocumentPtr& doc);
     virtual QTreeWidgetItem* createTreeItem(const DocumentTreeNode& node);
 
+    // Optional resumable population for large assemblies. One step adds at most one model-tree
+    // node and returns true when finished. An empty function requests the synchronous fallback.
+    virtual std::function<bool()> createTreeItemSteps(const DocumentTreeNode&, QTreeWidgetItem*) { return {}; }
+
     QTreeWidget* treeWidget() const { return m_treeWidget; }
     void setTreeWidget(QTreeWidget* tree) { m_treeWidget = tree; }
 

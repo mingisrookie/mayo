@@ -16,6 +16,7 @@ public:
     bool supportsDocumentTreeNode(const DocumentTreeNode& node) const override;
     void refreshTextTreeItem(const DocumentTreeNode& node, QTreeWidgetItem* treeItem) override;
     QTreeWidgetItem* createTreeItem(const DocumentTreeNode& node) override;
+    std::function<bool()> createTreeItemSteps(const DocumentTreeNode& node, QTreeWidgetItem* parent) override;
 
     WidgetModelTree_UserActions createUserActions(QObject* parent) override;
 

@@ -50,6 +50,7 @@ private:
     void toggleWidgetClipPlanes(bool on);
     void toggleWidgetExplode(bool on);
     void toggleWidgetMeasure(bool on);
+    void updateLoadingState(bool loading);
     void exclusiveButtonCheck(const ButtonFlat* btn);
 
     void createMenuViewProjections(QWidget* container);
@@ -78,6 +79,8 @@ private:
     ButtonFlat* m_btnEditClipping = nullptr;
     ButtonFlat* m_btnExplode = nullptr;
     ButtonFlat* m_btnMeasure = nullptr;
+    ButtonFlat* m_btnVisibility = nullptr;
+    ScopedSignalConnection m_loadingConnection;
 };
 
 } // namespace Mayo

@@ -130,12 +130,18 @@ WidgetGuiDocument::WidgetGuiDocument(GuiDocument* guiDoc, QWidget* parent)
     m_controller->signalDynamicActionStarted.connectSlot([=]{ m_guiDoc->stopViewCameraAnimation(); });
     m_controller->signalViewScaled.connectSlot([=]{ m_guiDoc->stopViewCameraAnimation(); });
     m_controller->signalMouseButtonClicked.connectSlot([=](Aspect_VKeyMouse btn) {
+        if (m_guiDoc->document()->isLoading())
+            return;
+
         if (btn == Aspect_VKeyMouse_LeftButton && !m_guiDoc->processAction(gfxScene->currentHighlightedOwner())) {
             gfxScene->select();
             m_qtOccView->redraw();
         }
     });
     m_controller->signalMultiSelectionToggled.connectSlot([=](bool on) {
+        if (m_guiDoc->document()->isLoading())
+            return;
+
         auto mode = on ? GraphicsScene::SelectionMode::Multi : GraphicsScene::SelectionMode::Single;
         gfxScene->setSelectionMode(mode);
     });
@@ -150,6 +156,10 @@ WidgetGuiDocument::WidgetGuiDocument(GuiDocument* guiDoc, QWidget* parent)
         this->layoutWidgetPanels();
         m_guiDoc->graphicsView().redraw();
     });
+    m_loadingConnection = m_guiDoc->document()->signalLoadingChanged.connectSlot(
+        &WidgetGuiDocument::updateLoadingState, this
+    );
+    this->updateLoadingState(m_guiDoc->document()->isLoading());
 }
 
 WidgetGuiDocument::~WidgetGuiDocument() = default;
@@ -229,6 +239,11 @@ void WidgetGuiDocument::toggleWidgetClipPlanes(bool on)
 
 void WidgetGuiDocument::toggleWidgetExplode(bool on)
 {
+    if (on && m_guiDoc->document()->isLoading()) {
+        m_btnExplode->setChecked(false);
+        return;
+    }
+
     if (!m_widgetExplodeAsm && on) {
         m_widgetExplodeAsm = new WidgetExplodeAssembly(m_guiDoc);
         this->createWidgetPanelContainer(m_widgetExplodeAsm);
@@ -239,6 +254,11 @@ void WidgetGuiDocument::toggleWidgetExplode(bool on)
 
 void WidgetGuiDocument::toggleWidgetMeasure(bool on)
 {
+    if (on && m_guiDoc->document()->isLoading()) {
+        m_btnMeasure->setChecked(false);
+        return;
+    }
+
     if (!m_widgetMeasure && on) {
         m_widgetMeasure = new WidgetMeasure(m_guiDoc);
         auto container = this->createWidgetPanelContainer(m_widgetMeasure);
@@ -253,6 +273,22 @@ void WidgetGuiDocument::toggleWidgetMeasure(bool on)
         m_widgetMeasure->setMeasureOn(on);
 
     this->updageWidgetPanelControls(m_widgetMeasure, m_btnMeasure);
+}
+
+void WidgetGuiDocument::updateLoadingState(bool loading)
+{
+    if (loading) {
+        m_btnMeasure->setChecked(false);
+        m_btnExplode->setChecked(false);
+        m_guiDoc->setExplodingFactor(0.);
+    }
+    m_btnMeasure->setEnabled(!loading);
+    m_btnExplode->setEnabled(!loading);
+    if (m_btnVisibility)
+        m_btnVisibility->setEnabled(!loading);
+    m_guiDoc->graphicsScene()->setSelectionMode(
+        loading ? GraphicsScene::SelectionMode::None : GraphicsScene::SelectionMode::Single
+    );
 }
 
 void WidgetGuiDocument::exclusiveButtonCheck(const ButtonFlat* btnCheck)
@@ -383,6 +419,7 @@ void WidgetGuiDocument::createMenuViewProjections(QWidget* container)
 void WidgetGuiDocument::createMenuItemVisibility(QWidget* container)
 {
     auto menuBtn = this->createViewBtn(container, Theme::Icon::VisibilityMenu, QString{});
+    m_btnVisibility = menuBtn;
     container->layout()->addWidget(menuBtn);
     menuBtn->setToolTip(tr("Show/hide items"));
     auto menu = this->createViewMenu(menuBtn);
@@ -411,6 +448,9 @@ void WidgetGuiDocument::createMenuItemVisibility(QWidget* container)
 
     // "Show all" action
     QObject::connect(actionShowAll, &QAction::triggered, this, [=]{
+        if (doc->isLoading())
+            return;
+
         for (TreeNodeId nodeId : doc->allEntityNodeIds())
             m_guiDoc->setNodeVisible(nodeId, true);
         m_guiDoc->graphicsScene()->redraw();
@@ -418,6 +458,9 @@ void WidgetGuiDocument::createMenuItemVisibility(QWidget* container)
 
     // "Show selection" action
     QObject::connect(actionShowSel, &QAction::triggered, this, [=]{
+        if (doc->isLoading())
+            return;
+
         for (TreeNodeId nodeId : fnGetDocSelectedNodeIds())
             m_guiDoc->setNodeVisible(nodeId, true);
         m_guiDoc->graphicsScene()->redraw();
@@ -425,6 +468,9 @@ void WidgetGuiDocument::createMenuItemVisibility(QWidget* container)
 
     // "Hide selection" action
     QObject::connect(actionHideSel, &QAction::triggered, this, [=]{
+        if (doc->isLoading())
+            return;
+
         for (TreeNodeId nodeId : fnGetDocSelectedNodeIds())
             m_guiDoc->setNodeVisible(nodeId, false);
         m_guiDoc->graphicsScene()->redraw();
@@ -432,6 +478,9 @@ void WidgetGuiDocument::createMenuItemVisibility(QWidget* container)
 
     // "Show selection only" action
     QObject::connect(actionShowSelOnly, &QAction::triggered, this, [=]{
+        if (doc->isLoading())
+            return;
+
         // Hide all entities(root nodes)
         for (TreeNodeId nodeId : doc->allEntityNodeIds())
             m_guiDoc->setNodeVisible(nodeId, false);
@@ -445,6 +494,9 @@ void WidgetGuiDocument::createMenuItemVisibility(QWidget* container)
 
     // Popup menu
     QObject::connect(menuBtn, &ButtonFlat::clicked, this, [=]{
+        if (doc->isLoading())
+            return;
+
         const bool allEntityVisible = std::all_of(
             doc->allEntityNodeIds().begin(), doc->allEntityNodeIds().end(),
             [=](TreeNodeId nodeId) { return m_guiDoc->nodeVisibleState(nodeId) == CheckState::On; }

@@ -9,6 +9,8 @@
 #include "../src/base/message_collecter.h"
 #include "../src/base/io_system.h"
 #include "../src/base/meta_enum.h"
+#include "../src/base/task_manager.h"
+#include "../src/base/task_progress.h"
 #include "signal_emit_spy.h"
 
 #include <QtTest/QtTest>
@@ -389,6 +391,98 @@ void TestIO::System_importInDocumentMultipleFilesReadFailure_test()
 
     QVERIFY(!importOk);
     QVERIFY(doc->entityCount() > 0);
+}
+
+void TestIO::System_importDeferredPublication_test()
+{
+    const auto app = makeOccHandle<Application>();
+    const auto doc = app->newDocument();
+    NCollection_Sequence<TDF_Label> pending;
+    std::vector<IO::System::ImportStage> stages;
+    bool transferred = false;
+    bool postProcessed = false;
+    const bool ok = m_ioSystem->importInDocument(IO::System::ArgsImport()
+        .setTargetDocument(doc).setFilepath("tests/inputs/cube.brep")
+        .setStageFinished([&](IO::System::ImportStage stage, double ms) {
+            QVERIFY(ms >= 0.);
+            stages.push_back(stage);
+        })
+        .setTransferCompleted([&](const NCollection_Sequence<TDF_Label>& labels, const IO::Reader&) {
+            QVERIFY(!labels.IsEmpty());
+            QCOMPARE(doc->entityCount(), 0);
+            transferred = true;
+        })
+        .setEntityPostProcessRequiredIf([](IO::Format) { return true; })
+        .setEntityPostProcess([&](TDF_Label, TaskProgress*) {
+            QVERIFY(transferred);
+            QCOMPARE(doc->entityCount(), 0);
+            postProcessed = true;
+        })
+        .setPublishEntities([&](const NCollection_Sequence<TDF_Label>& labels) {
+            QVERIFY(postProcessed);
+            QCOMPARE(doc->entityCount(), 0);
+            pending = labels;
+        }));
+    QVERIFY(ok);
+    QCOMPARE(doc->entityCount(), 0);
+    QVERIFY(!pending.IsEmpty());
+    const std::vector<IO::System::ImportStage> expected{
+        IO::System::ImportStage::Read, IO::System::ImportStage::Transfer,
+        IO::System::ImportStage::PostProcess, IO::System::ImportStage::Publish
+    };
+    QVERIFY(stages == expected);
+    doc->addEntityTreeNodeSequence(pending);
+    QCOMPARE(doc->entityCount(), pending.Length());
+    app->closeDocument(doc);
+}
+
+void TestIO::System_importCancelBeforePublication_test()
+{
+    const auto app = makeOccHandle<Application>();
+    const auto doc = app->newDocument();
+    TaskManager tasks;
+    bool ok = true;
+    bool postProcessed = false;
+    bool published = false;
+    const TaskId task = tasks.newTask([&](TaskProgress* progress) {
+        ok = m_ioSystem->importInDocument(IO::System::ArgsImport()
+            .setTargetDocument(doc).setFilepath("tests/inputs/cube.brep")
+            .setTaskProgress(progress)
+            .setTransferCompleted([&](const NCollection_Sequence<TDF_Label>&, const IO::Reader&) {
+                // exec() runs on the owning thread, so this safely requests cancellation
+                // exactly between transfer and post-processing.
+                tasks.requestAbort(progress->taskId());
+            })
+            .setEntityPostProcessRequiredIf([](IO::Format) { return true; })
+            .setEntityPostProcess([&](TDF_Label, TaskProgress*) { postProcessed = true; })
+            .setPublishEntities([&](const NCollection_Sequence<TDF_Label>&) { published = true; }));
+    });
+    tasks.exec(task);
+    QVERIFY(!ok);
+    QVERIFY(!postProcessed);
+    QVERIFY(!published);
+    QCOMPARE(doc->entityCount(), 0);
+    app->closeDocument(doc);
+}
+
+void TestIO::System_importPostProcessFailure_test()
+{
+    const auto app = makeOccHandle<Application>();
+    const auto doc = app->newDocument();
+    bool published = false;
+    MessageCollecter messages;
+    const bool ok = m_ioSystem->importInDocument(IO::System::ArgsImport()
+        .setTargetDocument(doc).setFilepath("tests/inputs/cube.brep").setMessenger(&messages)
+        .setEntityPostProcessRequiredIf([](IO::Format) { return true; })
+        .setEntityPostProcess([](TDF_Label, TaskProgress*) {
+            throw std::runtime_error("synthetic post-process failure");
+        })
+        .setPublishEntities([&](const NCollection_Sequence<TDF_Label>&) { published = true; }));
+    QVERIFY(!ok);
+    QVERIFY(!published);
+    QCOMPARE(doc->entityCount(), 0);
+    QVERIFY(messages.asString("\n", MessageType::Error).find("synthetic post-process failure") != std::string::npos);
+    app->closeDocument(doc);
 }
 
 } // namespace Mayo

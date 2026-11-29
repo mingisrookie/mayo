@@ -65,6 +65,11 @@ public:
     const std::string& title(TaskId id) const;
     void setTitle(TaskId id, std::string_view title);
 
+    // Configure before run(). Only jobs which isolate mutable data from the UI may opt in.
+    // Legacy jobs remain modal by default.
+    bool allowsInteraction(TaskId id) const;
+    void setAllowsInteraction(TaskId id, bool on);
+
     // Blocks the current thread until task of identifier 'id' has finished
     bool waitForDone(TaskId id, int msecs = -1);
 

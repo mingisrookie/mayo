@@ -38,6 +38,10 @@ public:
 
     // Apply properties contain in 'group' to the reader's parameter values(known in reader sub-class)
     virtual void applyProperties(const PropertyGroup* group) = 0;
+
+    // Conservative opt-in for persistent previews: true only when no external file can
+    // affect this import. Queried after transfer, when all references have been resolved.
+    virtual bool isSelfContained() const { return false; }
 };
 
 // Abstract base class for all reader factories

@@ -25,6 +25,7 @@ struct TaskManager::Entity {
     std::future<void> control;
     std::atomic<bool> isFinished = false;
     TaskAutoDestroy autoDestroy = TaskAutoDestroy::On;
+    bool allowsInteraction = false;
 };
 
 // Pimpl struct providing private(hidden) interface of TaskManager class
@@ -188,6 +189,19 @@ void TaskManager::setTitle(TaskId id, std::string_view title)
     Entity* entity = d->findEntity(id);
     if (entity)
         entity->title = title;
+}
+
+bool TaskManager::allowsInteraction(TaskId id) const
+{
+    const Entity* entity = d->findEntity(id);
+    return entity && entity->allowsInteraction;
+}
+
+void TaskManager::setAllowsInteraction(TaskId id, bool on)
+{
+    Entity* entity = d->findEntity(id);
+    if (entity)
+        entity->allowsInteraction = on;
 }
 
 TaskManager::Entity* TaskManager::Private::findEntity(TaskId id)

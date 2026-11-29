@@ -36,6 +36,7 @@
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QScrollArea>
 #include <QtWidgets/QStyle>
+#include <QtCore/QPointer>
 
 namespace Mayo {
 
@@ -223,6 +224,12 @@ void MainWindow::onOperationFinished(bool ok, const QString &msg)
 
 void MainWindow::onGuiDocumentAdded(GuiDocument* guiDoc)
 {
+    const QPointer<MainWindow> guardedThis(this);
+    guiDoc->document()->signalLoadingChanged.connectSlot([guardedThis](bool) {
+        if (guardedThis)
+            guardedThis->updateControlsActivation();
+    });
+
     auto gfxScene = guiDoc->graphicsScene();
     // Configure highlighting aspect
     auto fnConfigureHighlightStyle = [=](Prs3d_Drawer* drawer) {

@@ -32,6 +32,7 @@
 
 #include <QtDebug>
 #include <QtCore/QDir>
+#include <QtCore/QPointer>
 #include <QtWidgets/QMenu>
 #include <QtWidgets/QMessageBox>
 
@@ -283,8 +284,16 @@ QMenu* WidgetMainControl::createMenuModelTreeSettings()
 
     // Sync before menu show
     QObject::connect(menu, &QMenu::aboutToShow, this, [=]{
+        bool loading = false;
+        for (const GuiDocument* guiDoc : m_guiApp->guiDocuments())
+            loading = loading || guiDoc->document()->isLoading();
+
+        action->setEnabled(!loading);
+        for (QAction* usrAction : userActions.items)
+            usrAction->setEnabled(!loading);
+
         action->setChecked(appModule->properties()->linkWithDocumentSelector);
-        if (userActions.fnSyncItems)
+        if (!loading && userActions.fnSyncItems)
             userActions.fnSyncItems();
     });
 
@@ -293,6 +302,9 @@ QMenu* WidgetMainControl::createMenuModelTreeSettings()
 
 void WidgetMainControl::editDocumentTreeNode(const DocumentTreeNode& docTreeNode)
 {
+    if (!docTreeNode.isValid() || docTreeNode.document()->isLoading())
+        return;
+
     WidgetModelTree* uiModelTree = m_ui->widget_ModelTree;
     WidgetPropertiesEditor* uiEditor = m_ui->widget_Properties;
 
@@ -376,6 +388,11 @@ void WidgetMainControl::onApplicationItemSelectionChanged()
     gsl::span<const ApplicationItem> spanAppItem = m_guiApp->selectionModel()->selectedItems();
     if (spanAppItem.size() == 1) {
         const ApplicationItem& appItem = spanAppItem.front();
+        if (appItem.document()->isLoading()) {
+            emit this->updateGlobalControlsActivationRequired();
+            return;
+        }
+
         if (appItem.isDocument()) {
             auto dataProps = new DocumentPropertyGroup(appItem.document());
             WidgetPropertiesEditor* uiEditor = m_ui->widget_Properties;
@@ -511,6 +528,12 @@ int WidgetMainControl::widgetGuiDocumentCount() const
 
 void WidgetMainControl::onGuiDocumentAdded(GuiDocument* guiDoc)
 {
+    const QPointer<WidgetMainControl> guardedThis(this);
+    guiDoc->document()->signalLoadingChanged.connectSlot([guardedThis](bool) {
+        if (guardedThis)
+            guardedThis->onApplicationItemSelectionChanged();
+    });
+
     auto gfxScene = guiDoc->graphicsScene();
 
     // Configure 3D view behavior with respect to application settings
@@ -623,6 +646,12 @@ void WidgetMainControl::onCurrentDocumentIndexChanged(int idx)
 
 void WidgetMainControl::onDocumentFileChanged(const DocumentPtr& doc)
 {
+    if (doc->isLoading()) {
+        // Never reload/erase a document while its importer still owns the XDE data.
+        m_docFilesWatcher->acknowledgeDocumentFileChange(doc);
+        AppModule::get()->emitWarning("The source file changed during loading. Reopen it to load the new revision.");
+        return;
+    }
     const WidgetGuiDocument* widgetDoc = nullptr;
     for (int i = 0; i < this->widgetGuiDocumentCount(); ++i) {
         const DocumentPtr& candidateDoc = this->widgetGuiDocument(i)->guiDocument()->document();

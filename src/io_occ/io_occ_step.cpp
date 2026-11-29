@@ -158,6 +158,11 @@ NCollection_Sequence<TDF_Label> OccStepReader::transfer(DocumentPtr doc, TaskPro
     return Private::cafTransfer(*m_reader, doc, progress);
 }
 
+bool OccStepReader::isSelfContained() const
+{
+    return m_reader->ExternFiles().IsEmpty();
+}
+
 std::unique_ptr<PropertyGroup> OccStepReader::createProperties(PropertyGroup* parentGroup)
 {
     return std::make_unique<Properties>(parentGroup);

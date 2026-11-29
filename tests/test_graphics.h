@@ -30,6 +30,11 @@ private slots:
     void GuiDocument_nodeVisibilityPropagation_test();
     void GuiDocument_entityMappingLifecycle_test();
     void GuiDocument_destroyDisconnectsDocumentSignals_test();
+    void GuiDocument_progressivePreviewBudgetAndSelection_test();
+    void GuiDocument_progressiveFinalMappingPreservesInstances_test();
+    void GuiDocument_progressivePendingVisibility_test();
+    void GuiDocument_progressiveCancelAndRestart_test();
+    void GuiDocument_progressiveCameraFitOnce_test();
 };
 
 } // namespace Mayo

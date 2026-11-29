@@ -1,0 +1,46 @@
+/****************************************************************************
+** Copyright (c) 2026, Fougue SAS <https://www.fougue.pro>
+** SPDX-License-Identifier: BSD-2-Clause
+****************************************************************************/
+
+#pragma once
+
+#include "brep_meshing.h"
+#include "../base/mesh_preview.h"
+
+#include <functional>
+
+class TDF_Label;
+
+namespace Mayo {
+
+class TaskProgress;
+
+struct ProgressiveMesh {
+    enum class Result { Completed, Aborted };
+    // Called on the worker thread. Returning false requests an immediate stop.
+    // The callback may block to apply backpressure; it owns the moved snapshot.
+    using Publish = std::function<bool(MeshPreview&&)>;
+    using IsCanceled = std::function<bool()>;
+
+    // Ignores unbounded unmeshed faces and non-finite contributions, consistently
+    // with the existing display protection for imported infinite STEP surfaces.
+    static Bnd_Box finiteBounds(const TopoDS_Shape& shape);
+
+    // Requires exclusive ownership of the source XDE document for the duration
+    // of the call. The UI may only consume published detached snapshots until
+    // all document post-processing has finished.
+    // Each product definition is meshed once for all its occurrences. Relative
+    // quality settings use the original full-root tolerance, not a new tighter
+    // tolerance for each small component. Wire-only geometry is still meshed as
+    // before but has no shaded preview and appears in the final presentation.
+    static Result compute(
+        const TDF_Label& labelEntity,
+        const BRepMeshingOptions& options,
+        TaskProgress* progress,
+        const Publish& publish,
+        const IsCanceled& isCanceled = {}
+    );
+};
+
+} // namespace Mayo

@@ -216,6 +216,22 @@
 <context>
     <name>Mayo::AppModuleProperties</name>
     <message>
+        <source>progressiveLoading</source>
+        <translation>Progressive loading</translation>
+    </message>
+    <message>
+        <source>previewCache</source>
+        <translation>STEP preview cache</translation>
+    </message>
+    <message>
+        <source>Show completed parts while the remaining model is loading</source>
+        <translation>Show completed parts while the remaining model is loading</translation>
+    </message>
+    <message>
+        <source>Reuse a validated display preview when reopening a self-contained STEP file</source>
+        <translation>Reuse a validated display preview when reopening a self-contained STEP file</translation>
+    </message>
+    <message>
         <location filename="../src/app/app_module_properties.cpp" line="43"/>
         <source>language</source>
         <translation>Language</translation>
@@ -4250,6 +4266,21 @@ File: `%2`</source>
         <location filename="../src/base/occt_enums.cpp" line="37"/>
         <source>Default</source>
         <translation></translation>
+    </message>
+</context>
+<context>
+    <name>Mayo::ProgressiveLoader</name>
+    <message>
+        <source>Loading model... You can rotate and zoom as parts appear.</source>
+        <translation>Loading model... You can rotate and zoom as parts appear.</translation>
+    </message>
+    <message>
+        <source>Canceling... Waiting for the current CAD operation to finish.</source>
+        <translation>Canceling... Waiting for the current CAD operation to finish.</translation>
+    </message>
+    <message>
+        <source>Preparing exact model... Rotation and zoom remain available.</source>
+        <translation>Preparing exact model... Rotation and zoom remain available.</translation>
     </message>
 </context>
 </TS>

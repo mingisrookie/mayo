@@ -22,6 +22,22 @@
 <context>
     <name>Mayo::AppModuleProperties</name>
     <message>
+        <source>progressiveLoading</source>
+        <translation>边加载边显示</translation>
+    </message>
+    <message>
+        <source>previewCache</source>
+        <translation>STEP 预览缓存</translation>
+    </message>
+    <message>
+        <source>Show completed parts while the remaining model is loading</source>
+        <translation>加载过程中逐批显示已完成的零件</translation>
+    </message>
+    <message>
+        <source>Reuse a validated display preview when reopening a self-contained STEP file</source>
+        <translation>再次打开不依赖外部文件的 STEP 时，先显示经过校验的预览缓存</translation>
+    </message>
+    <message>
         <location filename="../src/app/app_module_properties.cpp" line="43"/>
         <source>language</source>
         <translation>语言</translation>
@@ -3914,6 +3930,21 @@ File: `%2`</source>
         <location filename="../src/base/occt_enums.cpp" line="37"/>
         <source>Default</source>
         <translation>默认</translation>
+    </message>
+</context>
+<context>
+    <name>Mayo::ProgressiveLoader</name>
+    <message>
+        <source>Loading model... You can rotate and zoom as parts appear.</source>
+        <translation>正在加载数模…零件将逐步显示，可旋转和缩放。</translation>
+    </message>
+    <message>
+        <source>Canceling... Waiting for the current CAD operation to finish.</source>
+        <translation>正在取消…等待当前 CAD 运算安全结束。</translation>
+    </message>
+    <message>
+        <source>Preparing exact model... Rotation and zoom remain available.</source>
+        <translation>正在准备完整数模…仍可旋转和缩放。</translation>
     </message>
 </context>
 </TS>

@@ -12,16 +12,21 @@
 #include "../qtcommon/qtcore_utils.h"
 #include "item_view_buttons.h"
 #include "theme.h"
+#include "app_module.h"
 #include "widget_model_tree_builder.h"
 
 #include <QtCore/QtDebug>
 #include <QtCore/QMetaType>
+#include <QtCore/QPointer>
+#include <QtCore/QTimer>
+#include <QtCore/QElapsedTimer>
 #include <QtGui/QMouseEvent>
 #include <QtWidgets/QTreeWidget>
 #include <QtWidgets/QTreeWidgetItemIterator>
 
 #include <gsl/util>
 #include <cassert>
+#include <exception>
 #include <memory>
 #include <unordered_map>
 
@@ -166,15 +171,21 @@ WidgetModelTree::WidgetModelTree(QWidget* widget)
             if (btnId == idBtnRemove && index.isValid()) {
                 const QTreeWidgetItem* treeItem = m_ui->treeWidget_Model->itemFromIndex(index);
                 const DocumentTreeNode entityNode = Internal::treeItemDocumentTreeNode(treeItem);
-                entityNode.document()->destroyEntity(entityNode.id());
+                if (entityNode.isValid() && !entityNode.document()->isLoading())
+                    entityNode.document()->destroyEntity(entityNode.id());
             }
     });
 
     this->connectTreeModelDataChanged(true);
+    m_populationTimer = new QTimer(this);
+    m_populationTimer->setInterval(16);
+    QObject::connect(m_populationTimer, &QTimer::timeout, this, &WidgetModelTree::processPendingPopulation);
 }
 
 WidgetModelTree::~WidgetModelTree()
 {
+    m_populationTimer->stop();
+    m_pendingPopulation.clear();
     delete m_ui;
 }
 
@@ -273,11 +284,33 @@ void WidgetModelTree::onDocumentAdded(const DocumentPtr& doc)
     Internal::setTreeItemDocument(treeItem, doc);
     Q_ASSERT(Internal::treeItemDocument(treeItem) == doc);
     m_ui->treeWidget_Model->addTopLevelItem(treeItem);
+    const QPointer<WidgetModelTree> guardedThis(this);
+    doc->signalLoadingChanged.connectSlot([guardedThis](bool) {
+        if (guardedThis)
+            guardedThis->updateLoadingState();
+    });
+    this->updateLoadingState();
+}
+
+void WidgetModelTree::updateLoadingState()
+{
+    // The shared tree can contain several documents. Keep its editing/selection disabled while
+    // an importer owns any document, while document tabs and 3D navigation remain available.
+    bool loading = !m_pendingPopulation.empty();
+    for (const GuiDocument* guiDoc : m_guiApp->guiDocuments())
+        loading = loading || guiDoc->document()->isLoading();
+
+    this->setEnabled(!loading);
 }
 
 void WidgetModelTree::onDocumentAboutToClose(const DocumentPtr& doc)
 {
+    const auto id = doc->identifier();
+    m_pendingPopulation.erase(std::remove_if(m_pendingPopulation.begin(), m_pendingPopulation.end(),
+        [=](const PendingPopulation& job) { return job.docId == id; }), m_pendingPopulation.end());
+    m_populationErrors.erase(id);
     delete this->findTreeItem(doc);
+    this->updateLoadingState();
 }
 
 void WidgetModelTree::onDocumentNameChanged(const DocumentPtr& doc, const std::string& /*name*/)
@@ -342,8 +375,20 @@ WidgetModelTreeBuilder* WidgetModelTree::findSupportBuilder(const DocumentTreeNo
 
 void WidgetModelTree::onDocumentEntityAdded(const DocumentPtr& doc, TreeNodeId entityId)
 {
-    QTreeWidgetItem* treeDocEntity = this->loadDocumentEntity({ doc, entityId });
     QTreeWidgetItem* treeDoc = this->findTreeItem(doc);
+    if (treeDoc && doc->isLoading()) {
+        auto builder = this->findSupportBuilder({ doc, entityId });
+        auto step = builder->createTreeItemSteps({ doc, entityId }, treeDoc);
+        if (step) {
+            m_pendingPopulation.push_back({ doc->identifier(), entityId, std::move(step) });
+            treeDoc->setExpanded(true);
+            m_populationTimer->start();
+            this->updateLoadingState();
+            return;
+        }
+    }
+
+    QTreeWidgetItem* treeDocEntity = this->loadDocumentEntity({ doc, entityId });
     if (treeDoc) {
         treeDoc->addChild(treeDocEntity);
         treeDoc->setExpanded(true);
@@ -352,8 +397,56 @@ void WidgetModelTree::onDocumentEntityAdded(const DocumentPtr& doc, TreeNodeId e
 
 void WidgetModelTree::onDocumentEntityAboutToBeDestroyed(const DocumentPtr& doc, TreeNodeId entityId)
 {
+    const auto docId = doc->identifier();
+    m_pendingPopulation.erase(std::remove_if(m_pendingPopulation.begin(), m_pendingPopulation.end(),
+        [=](const PendingPopulation& job) { return job.docId == docId && job.rootId == entityId; }),
+        m_pendingPopulation.end());
     QTreeWidgetItem* treeItem = this->findTreeItem({ doc, entityId });
     delete treeItem;
+    this->updateLoadingState();
+}
+
+bool WidgetModelTree::hasPendingPopulation(Document::Identifier docId) const
+{
+    return std::any_of(m_pendingPopulation.begin(), m_pendingPopulation.end(),
+        [=](const PendingPopulation& job) { return job.docId == docId; });
+}
+
+bool WidgetModelTree::hasPopulationFailed(Document::Identifier docId) const
+{
+    return m_populationErrors.find(docId) != m_populationErrors.end();
+}
+
+void WidgetModelTree::processPendingPopulation()
+{
+    QElapsedTimer elapsed;
+    elapsed.start();
+    size_t processed = 0;
+    while (!m_pendingPopulation.empty() && processed < 128 && elapsed.nsecsElapsed() < 4000000) {
+        PendingPopulation job = std::move(m_pendingPopulation.front());
+        m_pendingPopulation.pop_front();
+        try {
+            if (!job.step())
+                m_pendingPopulation.push_back(std::move(job));
+        }
+        catch (const Standard_Failure& error) {
+            m_populationErrors[job.docId] = error.GetMessageString()
+                    ? error.GetMessageString() : "Unable to populate the model hierarchy";
+        }
+        catch (const std::exception& error) {
+            m_populationErrors[job.docId] = error.what();
+        }
+        if (this->hasPopulationFailed(job.docId)) {
+            AppModule::get()->emitError(m_populationErrors.at(job.docId));
+            const auto docId = job.docId;
+            m_pendingPopulation.erase(std::remove_if(m_pendingPopulation.begin(), m_pendingPopulation.end(),
+                [=](const PendingPopulation& pending) { return pending.docId == docId; }), m_pendingPopulation.end());
+        }
+        ++processed;
+    }
+    if (m_pendingPopulation.empty())
+        m_populationTimer->stop();
+    this->updateLoadingState();
 }
 
 void WidgetModelTree::onTreeWidgetDocumentSelectionChanged(
@@ -368,7 +461,9 @@ void WidgetModelTree::onTreeWidgetDocumentSelectionChanged(
     vecDeselected.reserve(listDeselectedIndex.size());
     for (const QModelIndex& index : listSelectedIndex) {
         const QTreeWidgetItem* treeItem = m_ui->treeWidget_Model->itemFromIndex(index);
-        vecSelected.push_back(Internal::toApplicationItem(treeItem));
+        const ApplicationItem item = Internal::toApplicationItem(treeItem);
+        if (item.isValid() && !item.document()->isLoading())
+            vecSelected.push_back(item);
     }
 
     for (const QModelIndex& index : listDeselectedIndex) {
@@ -447,6 +542,9 @@ void WidgetModelTree::onTreeModelDataChanged(
         const QVariant var = indexItem.data(Internal::TreeItemDocumentTreeNodeRole);
         auto treeNode = var.isValid() ? var.value<DocumentTreeNode>() : DocumentTreeNode::null();
         if (!treeNode.isValid())
+            return;
+
+        if (treeNode.document()->isLoading())
             return;
 
         GuiDocument* guiDoc = m_guiApp->findGuiDocument(treeNode.document());

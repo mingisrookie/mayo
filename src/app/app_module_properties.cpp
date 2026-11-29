@@ -67,6 +67,8 @@ AppModuleProperties::AppModuleProperties(Settings* settings)
     settings->addSetting(&this->actionOnDocumentFileChange, groupId_application);
     settings->addSetting(&this->linkWithDocumentSelector, groupId_application);
     settings->addSetting(&this->forceOpenGlFallbackWidget, groupId_application);
+    settings->addSetting(&this->progressiveLoading, groupId_application);
+    settings->addSetting(&this->previewCache, groupId_application);
     settings->addSetting(&this->appUiState, groupId_application);
     this->recentFiles.setUserVisible(false);
     this->lastOpenDir.setUserVisible(false);
@@ -113,6 +115,8 @@ AppModuleProperties::AppModuleProperties(Settings* settings)
         this->linkWithDocumentSelector.setValue(true);
         this->appUiState.setValue({});
         this->forceOpenGlFallbackWidget.setValue(false);
+        this->progressiveLoading.setValue(true);
+        this->previewCache.setValue(true);
     });
     settings->addResetFunction(groupId_graphics, [this]{
         this->navigationStyle.setValue(View3dNavigationStyle::Mayo);
@@ -181,6 +185,8 @@ void AppModuleProperties::IO_bindParameters(const IO::System* ioSystem)
 
 void AppModuleProperties::retranslate()
 {
+    this->progressiveLoading.setDescription(textIdTr("Show completed parts while the remaining model is loading"));
+    this->previewCache.setDescription(textIdTr("Reuse a validated display preview when reopening a self-contained STEP file"));
     // System
     this->unitSystemSchema.mutableEnumeration().changeTrContext(AppModuleProperties::textIdContext());
 

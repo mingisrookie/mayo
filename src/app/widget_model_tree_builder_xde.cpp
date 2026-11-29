@@ -120,6 +120,76 @@ QTreeWidgetItem* WidgetModelTreeBuilder_Xde::createTreeItem(const DocumentTreeNo
     return this->buildXdeTree(nullptr, node);
 }
 
+std::function<bool()> WidgetModelTreeBuilder_Xde::createTreeItemSteps(
+        const DocumentTreeNode& node, QTreeWidgetItem* parent)
+{
+    struct State {
+        DocumentPtr doc;
+        TreeNodeId root = 0;
+        TreeNodeId next = 0;
+        std::unordered_map<TreeNodeId, QTreeWidgetItem*> items;
+        std::unordered_set<TreeNodeId> references;
+    };
+    auto state = std::make_shared<State>();
+    state->doc = node.document();
+    state->root = node.id();
+    state->next = node.id();
+    return [this, state, parent] {
+        if (state->next == 0)
+            return true;
+
+        const TreeNodeId id = state->next;
+        const auto& tree = state->doc->modelTree();
+        const TreeNodeId parentId = tree.nodeParent(id);
+        const auto parentFound = state->items.find(parentId);
+        QTreeWidgetItem* guiParent = parentFound != state->items.end() ? parentFound->second : parent;
+        const TDF_Label label = tree.nodeData(id);
+        if (label.IsNull())
+            return true;
+
+        if (m_isMergeXdeReferredShapeOn && XCaf::isShapeReference(label)) {
+            state->items[id] = guiParent;
+            state->references.insert(id);
+        }
+        else if (m_isMergeXdeReferredShapeOn) {
+            auto item = new QTreeWidgetItem(guiParent);
+            QString text = to_QString(CafUtils::labelAttrStdName(label));
+            TreeNodeId itemId = id;
+            if (state->references.find(parentId) != state->references.end()) {
+                text = this->referenceItemText(tree.nodeData(parentId), label);
+                itemId = parentId;
+            }
+            item->setText(0, text);
+            WidgetModelTree::setDocumentTreeNode(item, { state->doc, itemId });
+            const QIcon icon = Module::shapeIcon(label);
+            if (!icon.isNull())
+                item->setIcon(0, icon);
+            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+            item->setCheckState(0, Qt::Checked);
+            state->items[id] = item;
+        }
+        else {
+            state->items[id] = ThisType::guiCreateXdeTreeNode(guiParent, { state->doc, id });
+        }
+
+        if (const TreeNodeId child = tree.nodeChildFirst(id)) {
+            state->next = child;
+        }
+        else {
+            TreeNodeId current = id;
+            state->next = 0;
+            while (current != 0 && current != state->root) {
+                if (const TreeNodeId sibling = tree.nodeSiblingNext(current)) {
+                    state->next = sibling;
+                    break;
+                }
+                current = tree.nodeParent(current);
+            }
+        }
+        return state->next == 0;
+    };
+}
+
 WidgetModelTree_UserActions WidgetModelTreeBuilder_Xde::createUserActions(QObject *parent)
 {
     WidgetModelTree_UserActions userActions;

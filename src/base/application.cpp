@@ -160,11 +160,20 @@ void Application::closeDocument(const DocumentPtr& doc)
     if (!doc)
         return;
 
+    // Closing OCAF data while a reader/mesher is using it is not safe. The importer
+    // cancels now and performs the actual close once its worker has stopped.
+    if (doc->isLoading()) {
+        doc->signalCloseRequested.send();
+        return;
+    }
+
     XCAFApp_Application::Close(doc);
     doc->signalNameChanged.disconnectAll();
     doc->signalFilePathChanged.disconnectAll();
     doc->signalEntityAdded.disconnectAll();
     doc->signalEntityAboutToBeDestroyed.disconnectAll();
+    doc->signalLoadingChanged.disconnectAll();
+    doc->signalCloseRequested.disconnectAll();
     this->signalDocumentClosed.send(doc);
     //doc->Main().ForgetAllAttributes(true/*clearChildren*/);
 }

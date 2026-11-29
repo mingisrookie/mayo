@@ -19,6 +19,15 @@ class TestApp : public QObject {
 private slots:
     void BRepMeshingUtils_compute_allQualityLevels_test();
     void BRepMeshingUtils_compute_userDefined_test();
+    void ProgressiveMesh_sharedInstances_test();
+    void ProgressiveMesh_detachedSnapshots_test();
+    void ProgressiveMesh_rootTolerance_test();
+    void ProgressiveMesh_cancel_test();
+    void ProgressiveMesh_faceStyles_test();
+    void ProgressiveMesh_infiniteBounds_test();
+    void PreviewCache_roundTrip_test();
+    void PreviewCache_invalidPayload_test();
+    void PreviewCache_cancel_test();
 
     void DocumentFilesWatcher_test();
 

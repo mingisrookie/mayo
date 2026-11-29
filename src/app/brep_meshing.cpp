@@ -70,9 +70,8 @@ QuantityLength BRepMeshingUtils::chordalDeflectionEstimate(const TopoDS_Shape& s
     return (4 * diagMaxComp * relativeDeviation) * Quantity_Millimeter;
 }
 
-void BRepMeshingUtils::compute(
-        const TopoDS_Shape& shape, const BRepMeshingOptions& options, TaskProgress* progress
-    )
+OccBRepMeshParameters BRepMeshingUtils::parameters(
+        const TopoDS_Shape& referenceShape, const BRepMeshingOptions& options)
 {
     OccBRepMeshParameters params;
     params.InParallel = true;
@@ -86,9 +85,24 @@ void BRepMeshingUtils::compute(
     }
     else {
         const BRepMeshingOptions::Coefficients& coeffs = options.coefficients(options.quality);
-        params.Deflection = UnitSystem::millimeters(coeffs.chordalDeflection * chordalDeflectionEstimate(shape));
+        params.Deflection = UnitSystem::millimeters(
+            coeffs.chordalDeflection * chordalDeflectionEstimate(referenceShape)
+        );
         params.Angle = UnitSystem::radians(coeffs.angularDeflection * (20 * Quantity_Degree));
     }
+
+    return params;
+}
+
+void BRepMeshingUtils::compute(
+        const TopoDS_Shape& shape, const BRepMeshingOptions& options, TaskProgress* progress)
+{
+    compute(shape, parameters(shape, options), progress);
+}
+
+void BRepMeshingUtils::compute(
+        const TopoDS_Shape& shape, const OccBRepMeshParameters& params, TaskProgress* progress)
+{
 
     // NOTE BRepMesh_IncrementalMesh may go to infinite loop on degenerated cases(eg compound shape
     //      containing one vertex) because of resulting deflection that would be very small and

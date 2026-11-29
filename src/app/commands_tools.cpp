@@ -55,7 +55,9 @@ void CommandInspectXde::execute()
     const gsl::span<const ApplicationItem> spanAppItem = this->guiApp()->selectionModel()->selectedItems();
     DocumentPtr doc;
     for (const ApplicationItem& appItem : spanAppItem) {
-        if (appItem.document()->isXCafDocument()) {
+        if (appItem.document() && !appItem.document()->isLoading()
+            && appItem.document()->isXCafDocument())
+        {
             doc = appItem.document();
             break;
         }
@@ -75,6 +77,7 @@ bool CommandInspectXde::getEnabledStatus() const
             !spanSelectedAppItem.empty() ? spanSelectedAppItem.front() : ApplicationItem();
     return spanSelectedAppItem.size() == 1
             && firstAppItem.isValid()
+            && !firstAppItem.document()->isLoading()
             && firstAppItem.document()->isXCafDocument()
             && this->context()->currentPage() == IAppContext::Page::Documents
         ;
@@ -92,8 +95,21 @@ CommandEditOptions::CommandEditOptions(IAppContext* context)
 
 void CommandEditOptions::execute()
 {
+    if (!this->getEnabledStatus())
+        return;
+
     auto dlg = new DialogOptions(AppModule::get()->settings(), this->widgetMain());
     QtWidgetsUtils::asyncDialogExec(dlg);
+}
+
+bool CommandEditOptions::getEnabledStatus() const
+{
+    for (const GuiDocument* guiDoc : this->guiApp()->guiDocuments()) {
+        if (guiDoc->document()->isLoading())
+            return false;
+    }
+
+    return true;
 }
 
 } // namespace Mayo

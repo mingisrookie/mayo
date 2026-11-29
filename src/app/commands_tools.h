@@ -31,6 +31,7 @@ class CommandEditOptions : public Command {
 public:
     explicit CommandEditOptions(IAppContext* context);
     void execute() override;
+    bool getEnabledStatus() const override;
 
     static constexpr std::string_view Name = "edit-options";
 };

@@ -127,9 +127,6 @@ DialogTaskManager::~DialogTaskManager()
 
 void DialogTaskManager::onTaskStarted(TaskId taskId)
 {
-    if (!m_isRunning)
-        this->show();
-
     auto widget = new TaskWidget(m_ui->scrollAreaContents);
     widget->m_interruptBtn->setProperty(TaskWidget::TaskIdProp, quint64(taskId));
     QObject::connect(
@@ -140,6 +137,11 @@ void DialogTaskManager::onTaskStarted(TaskId taskId)
     m_taskIdToWidget.insert({ taskId, widget });
     ++m_taskCount;
     this->onTaskProgressStep(taskId, {});
+    this->updateWindowModality();
+    if (!m_isRunning)
+        this->show();
+
+    m_isRunning = true;
 }
 
 void DialogTaskManager::onTaskEnded(TaskId taskId)
@@ -154,11 +156,36 @@ void DialogTaskManager::onTaskEnded(TaskId taskId)
         m_taskIdToWidget.erase(taskId);
     }
 
-    --m_taskCount;
+    m_taskCount = static_cast<unsigned>(m_taskIdToWidget.size());
     if (m_taskCount == 0) {
         m_isRunning = false;
         this->accept();
     }
+    else {
+        this->updateWindowModality();
+    }
+}
+
+void DialogTaskManager::updateWindowModality()
+{
+    Qt::WindowModality modality = Qt::NonModal;
+    for (const auto& [taskId, widget] : m_taskIdToWidget) {
+        if (!m_taskMgr->allowsInteraction(taskId)) {
+            modality = Qt::WindowModal;
+            break;
+        }
+    }
+    if (this->windowModality() == modality)
+        return;
+
+    // Qt applies a modality change to a visible window only after it is shown again.
+    const bool wasVisible = this->isVisible();
+    if (wasVisible)
+        this->hide();
+
+    this->setWindowModality(modality);
+    if (wasVisible)
+        this->show();
 }
 
 void DialogTaskManager::onTaskProgress(TaskId taskId, double percent)

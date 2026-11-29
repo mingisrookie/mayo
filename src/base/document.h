@@ -15,6 +15,7 @@
 
 #include <string>
 #include <string_view>
+#include <atomic>
 
 namespace Mayo {
 
@@ -33,6 +34,11 @@ public:
 
     const FilePath& filePath() const;
     void setFilePath(const FilePath& fp);
+
+    // Loading documents are owned by an importer. UI inspection/export is gated until
+    // its worker and incremental presentation have both finished.
+    bool isLoading() const { return m_isLoading.load(); }
+    void setLoading(bool on);
 
     static const char NameFormatBinary[];
     static const char NameFormatXml[];
@@ -74,6 +80,8 @@ public:
     Signal<const FilePath&> signalFilePathChanged;
     Signal<TreeNodeId> signalEntityAdded;
     Signal<TreeNodeId> signalEntityAboutToBeDestroyed;
+    Signal<bool> signalLoadingChanged;
+    Signal<> signalCloseRequested;
 
 public: // -- from TDocStd_Document
     void BeforeClose() override;
@@ -101,6 +109,7 @@ private:
     FilePath m_filePath;
     XCaf m_xcaf;
     Tree<TDF_Label> m_modelTree;
+    std::atomic<bool> m_isLoading{false};
 };
 
 } // namespace Mayo
