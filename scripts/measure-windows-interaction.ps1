@@ -216,14 +216,155 @@ function Get-InteractionSummary([string]$TracePath) {
     }
 }
 
-function Get-StepHotspotSummary([string]$DiagnosticPath, [string]$ProcessLogPath) {
+function Get-ImmediateLoadingSummary([object[]]$Events, $LoadingReport = $null) {
+    $observations = @($Events | Where-Object {
+        $null -ne $_ -and $_.PSObject.Properties['event'] -and $_.event -in @(
+            'first_model_frame', 'final_model_frame', 'import_stage_finished', 'final_mesh_started',
+            'final_mesh_finished', 'final_mesh_plan', 'final_mesh_batch_started', 'final_mesh_batch_finished')
+    })
+    $issues = New-Object 'System.Collections.Generic.List[string]'
+    $isNonnegativeNumber = { param($value)
+        ($value -is [int] -or $value -is [long] -or $value -is [double] -or $value -is [decimal]) `
+            -and ![double]::IsNaN([double]$value) -and ![double]::IsInfinity([double]$value) -and $value -ge 0
+    }
+    $lastElapsed = -1.0
+    foreach ($event in $observations) {
+        if (!$event.PSObject.Properties['elapsed_ms'] -or !(& $isNonnegativeNumber $event.elapsed_ms)) {
+            $issues.Add('An immediate loading event has no valid session elapsed_ms')
+        }
+        elseif ($event.elapsed_ms -lt $lastElapsed) { $issues.Add('Immediate loading event clock moved backwards') }
+        else { $lastElapsed = [double]$event.elapsed_ms }
+    }
+    $firstEvents = @($observations | Where-Object event -eq 'first_model_frame')
+    $finalEvents = @($observations | Where-Object event -eq 'final_model_frame')
+    $first = $null; $final = $null; $firstMs = $null; $finalMs = $null
+    if ($firstEvents.Count -gt 1) { $issues.Add('Duplicate first_model_frame events; no unique first-frame measurement selected') }
+    elseif ($firstEvents.Count -eq 1) {
+        $first = $firstEvents[0]
+        if ($first.PSObject.Properties['first_frame_ms'] -and (& $isNonnegativeNumber $first.first_frame_ms)) {
+            $firstMs = $first.first_frame_ms
+            if ($first.PSObject.Properties['elapsed_ms'] -and $first.elapsed_ms -lt $firstMs) {
+                $issues.Add('First-frame observation is later than its own emission timestamp')
+            }
+        }
+        else { $issues.Add('Invalid immediate first_frame_ms') }
+    }
+    if ($finalEvents.Count -gt 1) { $issues.Add('Duplicate final_model_frame events; no unique final-frame measurement selected') }
+    elseif ($finalEvents.Count -eq 1) {
+        $final = $finalEvents[0]
+        if ($final.PSObject.Properties['final_frame_ms'] -and (& $isNonnegativeNumber $final.final_frame_ms)) {
+            $finalMs = $final.final_frame_ms
+            if ($final.PSObject.Properties['elapsed_ms'] -and $final.elapsed_ms -lt $finalMs) {
+                $issues.Add('Final-frame observation is later than its own emission timestamp')
+            }
+        }
+        else { $issues.Add('Invalid immediate final_frame_ms') }
+    }
+    $pairs = New-Object 'System.Collections.Generic.List[object]'
+    $openMesh = $null
+    foreach ($event in $observations) {
+        if ($event.event -eq 'final_mesh_started') {
+            if (!$event.PSObject.Properties['mesh_call_index'] -or !(& $isNonnegativeNumber $event.mesh_call_index) `
+                -or $event.mesh_call_index -le 0 -or [Math]::Floor($event.mesh_call_index) -ne $event.mesh_call_index) {
+                $issues.Add('Final mesh start has no valid call index')
+                continue
+            }
+            if ($null -ne $openMesh) { $issues.Add('Overlapping final mesh starts; preceding call has no matching finish') }
+            $pair = [pscustomobject]@{
+                mesh_call_index = $event.mesh_call_index
+                started_elapsed_ms = $(if ($event.PSObject.Properties['elapsed_ms']) { $event.elapsed_ms } else { $null })
+                finished_elapsed_ms = $null; duration_ms = $null; completed = $null; failed = $null; aborted = $null
+                status = 'started-without-finish'
+            }
+            $pairs.Add($pair)
+            $openMesh = $pair
+        }
+        elseif ($event.event -eq 'final_mesh_finished') {
+            if ($null -eq $openMesh -or !$event.PSObject.Properties['mesh_call_index'] `
+                -or !(& $isNonnegativeNumber $event.mesh_call_index) -or $event.mesh_call_index -le 0 `
+                -or [Math]::Floor($event.mesh_call_index) -ne $event.mesh_call_index `
+                -or $event.mesh_call_index -ne $openMesh.mesh_call_index) {
+                $issues.Add('Final mesh finish has no matching start/call index')
+                continue
+            }
+            $openMesh.finished_elapsed_ms = $(if ($event.PSObject.Properties['elapsed_ms']) { $event.elapsed_ms } else { $null })
+            if ($event.PSObject.Properties['duration_ms'] -and (& $isNonnegativeNumber $event.duration_ms)) {
+                $openMesh.duration_ms = $event.duration_ms
+            }
+            else { $issues.Add('Final mesh finish has no measured duration') }
+            if ($event.PSObject.Properties['completed'] -and $event.completed -is [bool]) {
+                $openMesh.completed = $event.completed
+                $openMesh.status = $(if ($event.completed) { 'completed' } else { 'finished-without-success' })
+            }
+            else { $issues.Add('Final mesh finish has no completion state'); $openMesh.status = 'invalid-finish' }
+            foreach ($flag in @('failed', 'aborted')) {
+                if ($event.PSObject.Properties[$flag]) {
+                    if ($event.$flag -is [bool]) { $openMesh.$flag = $event.$flag }
+                    else { $issues.Add("Final mesh finish has an invalid $flag flag") }
+                }
+            }
+            if ($openMesh.completed -eq $true -and ($openMesh.failed -eq $true -or $openMesh.aborted -eq $true)) {
+                $issues.Add('Final mesh completion contradicts its failure/cancellation state')
+            }
+            $openMesh = $null
+        }
+    }
+    $reportIssues = New-Object 'System.Collections.Generic.List[string]'
+    if ($null -ne $LoadingReport) {
+        foreach ($field in @('first_frame_ms', 'final_frame_ms')) {
+            $observed = $(if ($field -eq 'first_frame_ms') { $firstMs } else { $finalMs })
+            if ($null -ne $observed -and $LoadingReport.PSObject.Properties[$field] `
+                -and $null -ne $LoadingReport.$field `
+                -and (!(& $isNonnegativeNumber $LoadingReport.$field) `
+                    -or [Math]::Abs([double]$observed - [double]$LoadingReport.$field) -gt 0.001)) {
+                $reportIssues.Add("Immediate $field disagrees with the final loading report")
+            }
+        }
+        if ($null -ne $first -and $first.PSObject.Properties['geometry_completed_at_first_frame'] `
+            -and $LoadingReport.PSObject.Properties['geometry_completed_at_first_frame'] `
+            -and $first.geometry_completed_at_first_frame -ne $LoadingReport.geometry_completed_at_first_frame) {
+            $reportIssues.Add('Immediate first-frame geometry count disagrees with the final loading report')
+        }
+        if ($null -ne $final -and $final.PSObject.Properties['exact_instances'] `
+            -and $LoadingReport.PSObject.Properties['exact_instances'] `
+            -and $final.exact_instances -ne $LoadingReport.exact_instances) {
+            $reportIssues.Add('Immediate final-frame instance count disagrees with the final loading report')
+        }
+    }
+    $finished = @($pairs | Where-Object { $null -ne $_.finished_elapsed_ms -and $null -ne $_.duration_ms })
+    return [pscustomobject]@{
+        schema = 1; status = $(if ($observations.Count -eq 0) { 'not-supported-or-events-unavailable' }
+            elseif ($issues.Count -gt 0) { 'observed-with-invalid-records' } else { 'observed' })
+        event_count = $observations.Count; first_model_frame = $first; final_model_frame = $final
+        first_frame_ms = $firstMs; final_frame_ms = $finalMs
+        first_frame_source = $(if ($null -ne $firstMs) { 'immediate-first-model-frame-event' } else { 'unavailable' })
+        import_stages = @($observations | Where-Object event -eq 'import_stage_finished')
+        final_mesh_pairs = $pairs.ToArray()
+        final_mesh_unfinished_calls = @($pairs | Where-Object status -eq 'started-without-finish').Count
+        finished_final_mesh_duration_ms = $(if ($finished.Count -gt 0) { ($finished | Measure-Object -Property duration_ms -Sum).Sum } else { $null })
+        final_mesh_plans = @($observations | Where-Object event -eq 'final_mesh_plan')
+        final_mesh_batches = @($observations | Where-Object { $_.event -in @('final_mesh_batch_started', 'final_mesh_batch_finished') })
+        report_consistency = $(if ($null -eq $LoadingReport) { 'report-unavailable' }
+            elseif ($observations.Count -eq 0) { 'events-unavailable' }
+            elseif ($reportIssues.Count -gt 0) { 'conflict' } else { 'available-fields-agree' })
+        report_state_ready_ms = $(if ($null -ne $LoadingReport -and $LoadingReport.PSObject.Properties['ready_ms']) { $LoadingReport.ready_ms } else { $null })
+        report_full_frame_ready_ms = $(if ($null -ne $LoadingReport -and $LoadingReport.PSObject.Properties['full_frame_ready_ms']) { $LoadingReport.full_frame_ready_ms } else { $null })
+        event_issues = $issues.ToArray(); report_issues = $reportIssues.ToArray()
+        boundary = 'Immediate frame payloads and stage events use the loading session clock. Emission elapsed_ms is not a replacement for observation time. No interaction/Qt/startup clock is mixed in.'
+        incomplete_boundary = 'An observed first frame survives a missing final report. Unfinished final mesh calls have null duration/completion; neither ready nor full-frame readiness is inferred.'
+    }
+}
+
+function Get-StepHotspotSummary([string]$DiagnosticPath, [string]$ProcessLogPath, $LoadingReport = $null) {
     $messages = New-Object 'System.Collections.Generic.List[object]'
     $invalid = 0
     $source = 'unavailable'
     $lastElapsed = $null
+    $diagnosticEvents = @()
     if (Test-Path -LiteralPath $DiagnosticPath -PathType Leaf) {
         $parsed = Get-JsonLines $DiagnosticPath
         $invalid = $parsed.invalid_lines
+        $diagnosticEvents = $parsed.events
         foreach ($event in $parsed.events) {
             if ($null -eq $event) { continue }
             if ($event.PSObject.Properties['elapsed_ms'] -and $null -ne $event.elapsed_ms) {
@@ -333,6 +474,7 @@ function Get-StepHotspotSummary([string]$DiagnosticPath, [string]$ProcessLogPath
         top_copy_products = @($completed | Sort-Object copy_ms -Descending | Select-Object -First 20)
         top_publish_products = @($completed | Sort-Object publish_ms -Descending | Select-Object -First 20)
         operation_totals = $operationTotals; operations = $operations.ToArray(); final_assembly_transfers = $assembly.ToArray()
+        loading_progress = Get-ImmediateLoadingSummary $diagnosticEvents $LoadingReport
         timing_boundary = 'Per-product wall time: transfer call, detached-copy construction, and synchronous publish callback. Publish can include meshing, backpressure or first-frame waits; these values are not CPU time or a complete import-stage decomposition.'
         operation_boundary = 'Only the largest up to three named progress-scope intervals per product are logged. Attribution follows the last named OCCT progress scope, not an exclusive function profiler. Aggregated scope times are partial observations, never proof of a specific function cost.'
         incomplete_boundary = 'A start without completion has no measured transfer duration. Its lower bound uses the last available diagnostic event, not the time this summary is generated.'
@@ -482,9 +624,11 @@ for ($round = 1; $round -le $Runs; ++$round) {
                     ![string]::IsNullOrWhiteSpace($load.diagnostic_log) -and (Test-Path -LiteralPath $load.diagnostic_log)) {
                 $diagnosticPath = $load.diagnostic_log
             }
-            $hotspots = Get-StepHotspotSummary $diagnosticPath $processLogPath
+            $hotspots = Get-StepHotspotSummary $diagnosticPath $processLogPath $load
             $hotspotPath = Join-Path $runDir 'step-hotspots.json'
             $hotspots | ConvertTo-Json -Depth 12 | Set-Content $hotspotPath -Encoding UTF8
+            $hotspots.loading_progress | ConvertTo-Json -Depth 10 |
+                Set-Content (Join-Path $runDir 'loading-progress.json') -Encoding UTF8
             if ($hotspots.products.Count -gt 0) {
                 $hotspots.products | Select-Object -Property * -ExcludeProperty operations |
                     Export-Csv (Join-Path $runDir 'step-products.csv') -NoTypeInformation -Encoding UTF8
@@ -497,6 +641,7 @@ for ($round = 1; $round -le $Runs; ++$round) {
                 version = $entry.label; round = $round; exit_code = $exitCode; cache_phase = $cachePhase; cache_directory = $cache
                 warm_reopen_status = $(if ($cachePhase -eq 'cold') { 'not-requested-for-this-run' } elseif ($cacheHit -eq $true) { 'confirmed-cache-hit' } elseif ($cacheHit -eq $false) { 'cache-miss' } else { 'cache-hit-not-reported' })
                 loading = $load; loading_report_error = $loadReportError; interactions = $interactions
+                loading_progress = $hotspots.loading_progress
                 step_hotspots = [pscustomobject]@{
                     status = $hotspots.status; summary_file = $hotspotPath; completed_products = $hotspots.completed_products
                     incomplete_products = $hotspots.incomplete_products.Count; totals = $hotspots.totals
@@ -524,6 +669,10 @@ for ($round = 1; $round -le $Runs; ++$round) {
                 else { Write-Warning "Reopen $id did not complete with a reported cache hit; retained measurements are excluded from warm-cache medians." }
             }
             if ($null -eq $load -or $load.status -ne 'complete' -or $exitCode -ne 0) {
+                if ($null -ne $hotspots.loading_progress.first_frame_ms) {
+                    Write-Host ('Immediate model-frame event retained at {0:N2} ms; complete-state/full-frame readiness is not inferred.' -f `
+                        $hotspots.loading_progress.first_frame_ms)
+                }
                 Write-Warning "Run $id did not complete successfully; retained evidence is excluded from loading medians."
             }
         }

@@ -6,7 +6,7 @@ complete STEP-to-XDE transfer, so its first frame could still follow a long
 blank geometry-conversion stage.
 
 This document describes implementation behavior, regression coverage and
-measurement boundaries for progressive.6 and related releases. A published
+measurement boundaries for progressive.7 and related releases. A published
 build's qualification is established by the CI run and evidence linked from
 that release; the [release workflow](../.github/workflows/release_windows_progressive.yml)
 defines its checks. Performance on an industrial model must be assessed from
@@ -34,8 +34,9 @@ fixture coverage do not establish a speedup for another model or machine.
    `transferCompleted` callback returns, destroy the STEP reader before final
    meshing. The target document retains the completed geometry and attributes.
    Final meshing uses the user's
-   existing full-root quality settings. Assemblies already previewed during
-   conversion retain the complete-root mesher introduced in progressive.4. The
+   existing full-root quality settings. Progressive.7 meshes independent topology
+   components in sequential batches with those same absolute parameters; relative
+   deflection retains a complete-root operation. The
    final STEPCAF path also performs the ordinary edge-regularity encoding.
 4. Publish the finished document on the UI thread, replace temporary presentations
    with the exact model, and finish the model tree. Published occurrences become
@@ -133,7 +134,7 @@ Copied BRep geometry is released as soon as its mesh-only snapshot is created.
 Each background product worker disables nested face-level meshing parallelism.
 The first product and synchronous comparison mode retain OCCT's face-level
 parallelism because no competing product mesh workers are active. Final
-full-root meshing retains its existing OCCT parallel setting and starts after
+meshing retains its existing OCCT parallel setting within each batch and starts after
 the preview workers have drained. Mesh workers do not mutate `TaskProgress` or
 the XDE document; cancellation reaches OCCT through an independent predicate.
 Every exception, cancellation and import exit joins all workers and active
@@ -190,10 +191,44 @@ replace the requested final-quality mesh. The progressive.3 cache path invoked
 the mesher separately for each product after conversion, even though previews
 were already visible. Progressive.4 introduced complete-root meshing followed by
 `snapshotMeshed()` copies of the final product meshes for caching. Progressive.6
-retains complete-root final meshing and reuses existing preview packets for the
-cache, removing that cache-only final snapshot pass. Final parameters still come
+reuses existing preview packets for the cache, removing that cache-only final
+snapshot pass. Progressive.7 further batches independent topology components
+during final meshing. Final parameters still come
 from the complete root and the user's settings. Boundaryless infinite faces are
 excluded from meshing while their source geometry and independent edges remain.
+
+### Sequential final-mesh batches in progressive.7
+
+The final mesher builds temporary discrete representations of faces, edges and
+pcurves in addition to the triangulations that remain in the document. For an
+absolute deflection, the progressive path groups independent topology components
+and runs a separate mesher for each batch. Each mesher and its temporary model
+are destroyed before the next starts. The parameters are computed once from the
+original complete root; a smaller batch does not receive a tighter deflection.
+
+The planner conservatively keeps shared underlying face, edge and vertex topology
+together. It preserves the first encountered shape location/orientation for the
+actual mesher input, follows OCCT's face/edge discovery rules, and does not compare
+product names or geometric similarity. It does not change the source assembly,
+copy its BRep geometry, clean existing triangulations, or collect presentation
+styles and occurrence lists. Complete finite faces and independent geometric
+edges remain eligible. Existing protection for unbounded unmeshed faces remains
+in effect without deleting them from the document.
+
+The default packing targets are 2,048 unique faces and 8,192 discovered edges.
+A connected component that exceeds a target occupies its own batch and is never
+cut apart. These targets do not impose a hard process-memory limit: final meshes,
+the source document, display objects and graphics buffers still consume memory.
+Face-level parallelism is preserved inside each batch. The source document is
+published only after every batch succeeds. Cancellation and exceptions retain the
+same source-document ownership and cleanup rules.
+
+`Relative=true` retains the original whole-root mesher because OCCT uses that
+operation's shape bounds to derive relative deflection. In that path the optional
+topology counts are unavailable, rather than reported as zero. Regression cases
+compare whole-root and batched results at the same precision, including shared
+edges, periodic seams, repeated placements, existing meshes and cancellation.
+Actual speed and memory changes require complete run measurements.
 
 ### Releasing the STEP reader before final meshing
 
@@ -306,6 +341,19 @@ with a `load_started` event and appends `transfer_diagnostic` events with elapse
 milliseconds, UTC timestamp, level and message. The sidecar exists while loading
 is still in progress and does not depend on successful completion or a final
 JSON report. The completed report also records its `diagnostic_log` path.
+
+Progressive.7 additionally writes `first_model_frame` and `final_model_frame`
+using the same observed values and monotonic session clock as the final report.
+`import_stage_finished` records completed read, transfer, postprocess and publish
+stages. Final meshing emits `final_mesh_started`, a `final_mesh_plan`, per-batch
+start/finish records, and `final_mesh_finished`; each root call has its own
+`mesh_call_index`. The records include current resident memory where available,
+process peak memory, the batch plan and completion/cancellation/failure state.
+An exception produces a failed finish record before it propagates. A missing
+finish record after abrupt termination remains unfinished work, not a zero time.
+An observed first frame in an interrupted run does not establish full readiness
+or a committed preview cache. The Windows helper retains this evidence in
+`loading-progress.json` even when the final loading report is absent.
 
 For example, `--loading-report first-open.json` produces
 `first-open.json.events.jsonl`. Without an explicit report path, every load gets

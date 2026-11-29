@@ -254,6 +254,49 @@ slower geometry conversion. Per-product conversion timing and
 measured memory under identical settings. Releasing ownership does not guarantee
 that an allocator immediately returns freed pages to the operating system.
 
+## Final-mesh batches and live completion evidence
+
+For absolute mesh deflection, the progressive final-mesh path groups independent
+topology components into sequential batches. It computes the mesh parameters once
+from the original root and reuses those parameters for every batch. It does not
+derive a tighter tolerance from each small batch, change the source XDE hierarchy,
+or identify products by name or geometric similarity. Underlying shared topology
+is kept in the same component; a component larger than the target budget remains
+whole. Each completed batch releases its mesher and temporary discrete model
+before the next batch starts. Existing face-level parallelism remains enabled
+inside a batch. `Relative=true` keeps the original whole-root operation because
+OCCT derives additional relative-deflection information from that operation's
+input shape.
+
+The face and edge budgets are packing targets, not process-memory limits. Final
+triangulations still belong to the source document and accumulate across batches;
+final presentation, selection data and graphics buffers also require memory.
+Releasing a temporary model does not establish a specific RSS reduction. Measure
+the real peak and full-ready endpoints before claiming a performance benefit.
+OCCT already deduplicates repeated placed faces internally; instance count alone
+is not evidence that the original whole-root mesher converted every instance
+independently.
+
+The sidecar now writes `first_model_frame` and `final_model_frame` at their actual
+loader observations, using the same monotonic clock and values as the final
+loading report. It also writes `import_stage_finished`, `final_mesh_started`,
+`final_mesh_plan`, per-batch start/finish events, and `final_mesh_finished`.
+These records are flushed as they happen, so an interrupted run can retain an
+observed first frame and completed stages without pretending it became ready.
+Batch events include current resident memory where supported, process peak
+memory, topology counts when available, and cancellation/failure state. Missing
+topology counts on the relative whole-root path are null, not zero.
+
+For a plan event, `duration_ms` is planning time; for a batch-finished event it
+includes that batch's mesher construction, execution and destruction. The outer
+final-mesh event includes planning and diagnostics as well. The historical report
+field `bulk_final_mesh_ms` retains its name for compatibility and covers the
+complete final-mesh operation across all batches. Do not add nested batch times
+to that outer duration, or equate an unfinished batch with zero time. Separate
+root calls are identified by `mesh_call_index`; report `final_mesh_plans` retains
+their individual plans rather than treating overlapping topology in different
+roots as globally unique.
+
 ## Linux native GUI sampler
 
 `scripts/benchmark-gui-process.py` runs all three source versions under the same

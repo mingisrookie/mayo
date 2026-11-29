@@ -21,6 +21,8 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Iterator.hxx>
+#include <TopTools_IndexedMapOfShape.hxx>
+#include <TopTools_MapOfShape.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFPrs.hxx>
 #include <XCAFPrs_IndexedDataMapOfShapeStyle.hxx>
@@ -29,6 +31,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -493,6 +496,194 @@ ProgressiveMesh::Result processProducts(
     return canceled() ? Result::Aborted : Result::Completed;
 }
 
+// Connectivity is deliberately more conservative than OCCT's edge identity:
+// two placed edges sharing a TShape must stay in one operation, because polygon
+// commits change that shared TShape. The actual selected shapes keep their first
+// encountered location/orientation; this identity map never rewrites geometry.
+class MeshConnectivity {
+public:
+    std::size_t add()
+    {
+        const std::size_t index = m_parents.size();
+        m_parents.push_back(index);
+        m_sizes.push_back(1);
+        return index;
+    }
+
+    std::size_t find(std::size_t index)
+    {
+        while (m_parents[index] != index) {
+            m_parents[index] = m_parents[m_parents[index]];
+            index = m_parents[index];
+        }
+        return index;
+    }
+
+    void unite(std::size_t first, std::size_t second)
+    {
+        first = this->find(first);
+        second = this->find(second);
+        if (first == second)
+            return;
+        if (m_sizes[first] < m_sizes[second])
+            std::swap(first, second);
+        m_parents[second] = first;
+        m_sizes[first] += m_sizes[second];
+    }
+
+private:
+    std::vector<std::size_t> m_parents;
+    std::vector<std::size_t> m_sizes;
+};
+
+struct FinalMeshBatch {
+    std::vector<std::size_t> items;
+    std::size_t faces = 0;
+    std::size_t edges = 0;
+};
+
+struct FinalMeshPlan {
+    // Geometric faces plus independent geometric edges only. Mesh-only faces,
+    // vertices and the source assembly/container topology remain untouched.
+    std::vector<TopoDS_Shape> items;
+    std::vector<FinalMeshBatch> batches;
+    ProgressiveMesh::FinalMeshEvent statistics;
+};
+
+bool makeFinalMeshPlan(
+        const TopoDS_Shape& shape,
+        const ProgressiveMesh::FinalMeshSettings& settings,
+        const std::function<bool()>& canceled,
+        FinalMeshPlan& plan)
+{
+    MeshConnectivity connectivity;
+    std::unordered_map<const TopoDS_TShape*, std::size_t> edgeOwner;
+    std::unordered_map<const TopoDS_TShape*, std::size_t> vertexOwner;
+    // OCCT's visitor retains the location of edges in faces, but clears the
+    // location of independent edges. Use that same identity for edge counts;
+    // the TShape-only map above is used exclusively to join components.
+    TopTools_IndexedMapOfShape modelEdges;
+    std::vector<std::size_t> modelEdgeOwners;
+    auto addEdge = [&](const TopoDS_Edge& edge, std::size_t item) {
+        const auto owner = edgeOwner.emplace(edge.TShape().get(), item);
+        if (!owner.second)
+            connectivity.unite(item, owner.first->second);
+        const int edgeIndex = modelEdges.Add(edge);
+        if (std::size_t(edgeIndex) > modelEdgeOwners.size())
+            modelEdgeOwners.push_back(item);
+    };
+    auto addItem = [&](const TopoDS_Shape& item) {
+        const std::size_t index = connectivity.add();
+        plan.items.push_back(item);
+        return index;
+    };
+    auto joinVertices = [&](const TopoDS_Shape& itemShape, std::size_t item) {
+        for (TopExp_Explorer it(itemShape, TopAbs_VERTEX); it.More(); it.Next()) {
+            if (canceled())
+                return false;
+            const auto owner = vertexOwner.emplace(it.Current().TShape().get(), item);
+            if (!owner.second)
+                connectivity.unite(item, owner.first->second);
+        }
+        return true;
+    };
+
+    // Match IMeshTools_ShapeExplorer: visit free edges before face edges.
+    TopTools_MapOfShape freeEdges;
+    for (TopExp_Explorer it(shape, TopAbs_EDGE, TopAbs_FACE); it.More(); it.Next()) {
+        if (canceled())
+            return false;
+        const TopoDS_Edge& edge = TopoDS::Edge(it.Current());
+        if (!BRepUtils::isGeometric(edge))
+            continue;
+        const TopoDS_Edge identity = TopoDS::Edge(edge.Located(TopLoc_Location()));
+        if (freeEdges.Add(identity)) {
+            const std::size_t item = addItem(edge);
+            addEdge(identity, item);
+            if (!joinVertices(edge, item))
+                return false;
+        }
+    }
+
+    TopTools_MapOfShape faces;
+    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
+        if (canceled())
+            return false;
+        const TopoDS_Face& face = TopoDS::Face(it.Current());
+        if (!faces.Add(face.Located(TopLoc_Location())) || !BRepUtils::isGeometric(face))
+            continue;
+        const std::size_t item = addItem(face);
+        ++plan.statistics.uniqueFaces;
+        // Include internal vertices as well as boundary endpoints. This is
+        // conservative, and also keeps connected free-wire chains together.
+        if (!joinVertices(face, item))
+            return false;
+        for (TopExp_Explorer edgeIt(face, TopAbs_EDGE); edgeIt.More(); edgeIt.Next()) {
+            if (canceled())
+                return false;
+            const TopoDS_Edge& edge = TopoDS::Edge(edgeIt.Current());
+            if (BRepUtils::isGeometric(edge))
+                addEdge(edge, item);
+        }
+    }
+    if (canceled())
+        return false;
+
+    // Item order is stable. In particular, retain face order within each
+    // component so OCCT's surface-type ordering and first-pcurve choices match
+    // the whole-root operation. No styles, labels or occurrence lists are built.
+    std::vector<FinalMeshBatch> components;
+    std::unordered_map<std::size_t, std::size_t> componentIndex;
+    for (std::size_t index = 0; index < plan.items.size(); ++index) {
+        if (canceled())
+            return false;
+        const std::size_t root = connectivity.find(index);
+        auto entry = componentIndex.emplace(root, components.size());
+        if (entry.second)
+            components.emplace_back();
+        FinalMeshBatch& component = components[entry.first->second];
+        component.items.push_back(index);
+        if (plan.items[index].ShapeType() == TopAbs_FACE)
+            ++component.faces;
+    }
+    for (const std::size_t item : modelEdgeOwners) {
+        if (canceled())
+            return false;
+        ++components[componentIndex.at(connectivity.find(item))].edges;
+    }
+
+    const std::size_t faceBudget = std::max(std::size_t(1), settings.faceBudget);
+    const std::size_t edgeBudget = std::max(std::size_t(1), settings.edgeBudget);
+    auto exceeds = [](std::size_t current, std::size_t extra, std::size_t budget) {
+        return extra > budget || current > budget - extra;
+    };
+    FinalMeshBatch batch;
+    for (const FinalMeshBatch& component : components) {
+        if (canceled())
+            return false;
+        plan.statistics.maxComponentFaces = std::max(plan.statistics.maxComponentFaces, component.faces);
+        plan.statistics.maxComponentEdges = std::max(plan.statistics.maxComponentEdges, component.edges);
+        if (!batch.items.empty()
+                && (exceeds(batch.faces, component.faces, faceBudget)
+                    || exceeds(batch.edges, component.edges, edgeBudget)))
+        {
+            plan.batches.push_back(std::move(batch));
+            batch = {};
+        }
+        batch.items.insert(batch.items.end(), component.items.begin(), component.items.end());
+        batch.faces += component.faces;
+        batch.edges += component.edges;
+    }
+    if (!batch.items.empty())
+        plan.batches.push_back(std::move(batch));
+
+    plan.statistics.topologyCountsAvailable = true;
+    plan.statistics.uniqueEdges = modelEdgeOwners.size();
+    plan.statistics.components = components.size();
+    plan.statistics.batchCount = plan.batches.size();
+    return !canceled();
+}
+
 } // namespace
 
 Bnd_Box ProgressiveMesh::finiteBounds(const TopoDS_Shape& shape)
@@ -588,7 +779,8 @@ ProgressiveMesh::Result ProgressiveMesh::computeFinal(
         const TDF_Label& labelEntity,
         const BRepMeshingOptions& options,
         TaskProgress* progress,
-        const IsCanceled& isCanceled)
+        const IsCanceled& isCanceled,
+        const FinalMeshSettings* execution)
 {
     const std::function<bool()> canceled = [&] {
         return TaskProgress::isAbortRequested(progress) || (isCanceled && isCanceled());
@@ -598,12 +790,100 @@ ProgressiveMesh::Result ProgressiveMesh::computeFinal(
     if (labelEntity.IsNull() || !XCaf::isShape(labelEntity))
         return Result::Completed;
 
+    using Clock = std::chrono::steady_clock;
+    const auto elapsedMs = [](const Clock::time_point& start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    const FinalMeshSettings defaultSettings;
+    const FinalMeshSettings& settings = execution ? *execution : defaultSettings;
+    auto notify = [&](const FinalMeshEvent& event) noexcept {
+        try {
+            if (settings.observer)
+                settings.observer(event);
+        }
+        catch (...) {
+            // Logging must not change meshing results or mask its exceptions.
+        }
+    };
+
+    const auto planStart = Clock::now();
     const TopoDS_Shape rootShape = XCaf::shape(labelEntity);
     const OccBRepMeshParameters parameters = BRepMeshingUtils::parameters(rootShape, options);
     const TopoDS_Shape meshShape = finiteMeshShape(rootShape, canceled);
     if (canceled())
         return Result::Aborted;
-    BRepMeshingUtils::compute(meshShape, parameters, progress, canceled);
+
+    FinalMeshPlan plan;
+    if (parameters.Relative) {
+        // Relative deflection depends on OCCT's complete model bounding box.
+        // Reusing the numeric parameters on a smaller group is not equivalent.
+        plan.statistics.strategy = FinalMeshStrategy::WholeRootRelative;
+        plan.statistics.batchCount = 1;
+    }
+    else if (!makeFinalMeshPlan(meshShape, settings, canceled, plan)) {
+        return Result::Aborted;
+    }
+    plan.statistics.elapsedMs = elapsedMs(planStart);
+    notify(plan.statistics);
+    if (canceled())
+        return Result::Aborted;
+
+    const double totalWork = double(plan.statistics.uniqueFaces) + double(plan.statistics.uniqueEdges);
+    for (std::size_t index = 0; index < plan.statistics.batchCount; ++index) {
+        if (canceled())
+            return Result::Aborted;
+        FinalMeshEvent event = plan.statistics;
+        event.phase = FinalMeshPhase::BatchStarted;
+        event.batchIndex = index + 1;
+        event.elapsedMs = 0;
+        double portion = 100.;
+        if (!parameters.Relative) {
+            const FinalMeshBatch& batch = plan.batches[index];
+            event.batchFaces = batch.faces;
+            event.batchEdges = batch.edges;
+            portion = 100. * (double(batch.faces) + double(batch.edges)) / totalWork;
+        }
+        TaskProgress batchProgress(progress, portion);
+        notify(event);
+
+        const auto batchStart = Clock::now();
+        try {
+            if (parameters.Relative) {
+                BRepMeshingUtils::compute(meshShape, parameters, &batchProgress, canceled);
+            }
+            else {
+                const FinalMeshBatch& batch = plan.batches[index];
+                if (batch.items.size() == 1) {
+                    BRepMeshingUtils::compute(plan.items[batch.items.front()], parameters, &batchProgress, canceled);
+                }
+                else {
+                    TopoDS_Compound compound;
+                    BRep_Builder builder;
+                    builder.MakeCompound(compound);
+                    for (const std::size_t item : batch.items) {
+                        if (canceled())
+                            break;
+                        builder.Add(compound, plan.items[item]);
+                    }
+                    if (!canceled())
+                        BRepMeshingUtils::compute(compound, parameters, &batchProgress, canceled);
+                }
+            }
+        }
+        catch (...) {
+            event.phase = FinalMeshPhase::BatchFinished;
+            event.elapsedMs = elapsedMs(batchStart);
+            event.failed = true;
+            notify(event);
+            throw;
+        }
+        event.phase = FinalMeshPhase::BatchFinished;
+        event.elapsedMs = elapsedMs(batchStart);
+        event.aborted = canceled();
+        notify(event);
+        if (event.aborted)
+            return Result::Aborted;
+    }
     return canceled() ? Result::Aborted : Result::Completed;
 }
 

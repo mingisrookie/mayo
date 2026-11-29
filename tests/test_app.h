@@ -33,6 +33,15 @@ private slots:
     void ProgressiveMesh_snapshotMeshed_noMutation_test();
     void ProgressiveMesh_snapshotMeshed_cancel_test();
     void ProgressiveMesh_computeFinal_unboundedAndWire_test();
+    void ProgressiveMesh_finalTopologyBatches_test();
+    void ProgressiveMesh_finalTopologyBatches_test_data();
+    void ProgressiveMesh_finalSharedTopology_test();
+    void ProgressiveMesh_finalSharedVertexAndFreeEdges_test();
+    void ProgressiveMesh_finalRelativeFallback_test();
+    void ProgressiveMesh_finalExistingMeshes_test();
+    void ProgressiveMesh_finalCancelAndDiagnostics_test();
+    void ProgressiveMesh_finalMeshingStress_test();
+    void ProgressiveMesh_finalMeshingStress_test_data();
     void PreviewMeshPipeline_overlapAndBounds_test();
     void PreviewMeshPipeline_cancelJoins_test();
     void PreviewMeshPipeline_cancelBlockedPublication_test();

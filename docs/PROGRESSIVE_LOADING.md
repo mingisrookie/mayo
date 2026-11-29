@@ -2,7 +2,7 @@
 
 The current implementation, configuration, diagnostics and verification contract
 are documented in [First-open STEP geometry previews](../doc/progressive_step_loading.md).
-That document also distinguishes the progressive.6 source changes from pending
+That document also distinguishes the progressive.7 source changes from pending
 release qualification and performance measurements.
 
 For Windows testing, its

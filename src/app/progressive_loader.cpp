@@ -34,6 +34,7 @@
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QPointer>
@@ -58,6 +59,9 @@
 #include <psapi.h>
 #else
 #include <sys/resource.h>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #endif
 
 namespace Mayo {
@@ -175,6 +179,11 @@ public:
         // Optional-cache failure falls back to normal importing. Record its
         // severity above without opening the application's modal warning box.
         AppModule::get()->emitInfo(message);
+    }
+
+    void emitEvent(QJsonObject event)
+    {
+        this->write(std::move(event));
     }
 
 private:
@@ -331,6 +340,8 @@ struct LoadingSession {
     double firstFrameWaitMs = 0.;
     double conversionPreviewMs = 0.;
     double finalMeshMs = 0.;
+    std::size_t finalMeshCalls = 0;
+    QJsonArray finalMeshPlans;
     double cacheSnapshotMs = 0.;
     PreviewMeshPipeline::Statistics meshStatistics;
     double cpuStartMs = processCpuTimeMs();
@@ -436,6 +447,34 @@ std::uint64_t processPeakMemory()
     return 0;
 }
 
+std::uint64_t processResidentMemory()
+{
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        return counters.WorkingSetSize;
+#elif defined(__linux__)
+    QFile memoryFile(QStringLiteral("/proc/self/statm"));
+    if (memoryFile.open(QIODevice::ReadOnly)) {
+        const auto fields = memoryFile.readLine().simplified().split(' ');
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        bool ok = false;
+        const auto pages = fields.size() > 1 ? fields[1].toULongLong(&ok) : 0;
+        if (ok && pageSize > 0)
+            return pages * std::uint64_t(pageSize);
+    }
+#endif
+    return 0;
+}
+
+void addMemoryDiagnostic(QJsonObject& event)
+{
+    const auto resident = processResidentMemory();
+    event["process_resident_memory_bytes"] = resident > 0
+            ? QJsonValue(double(resident)) : QJsonValue(QJsonValue::Null);
+    event["process_peak_memory_bytes"] = double(processPeakMemory());
+}
+
 class LoadingController : public QObject {
 public:
     LoadingController(IAppContext* context, const DocumentPtr& doc, const FilePath& path)
@@ -473,6 +512,22 @@ public:
                     m_firstFrameBeforeGeometryComplete = total > 0
                             && m_geometryCompletedAtFirstFrame < total
                             && m_session->geometryCompleteMs.load() < 0.;
+                    try {
+                        QJsonObject event;
+                        event["event"] = "first_model_frame";
+                        event["first_frame_ms"] = m_firstFrameMs;
+                        event["geometry_completed_at_first_frame"] = double(m_geometryCompletedAtFirstFrame);
+                        event["geometry_total_products"] = double(total);
+                        event["before_geometry_complete_at_observation"] = m_firstFrameBeforeGeometryComplete;
+                        event["preview_instances"] = double(m_guiDoc->previewDisplayedCount());
+                        event["exact_instances"] = double(m_guiDoc->finalMappedCount());
+                        if (m_diagnostics)
+                            m_diagnostics->emitEvent(std::move(event));
+                    }
+                    catch (...) {
+                        // An optional diagnostic must not delay acknowledgement
+                        // of the frame that has already been rendered.
+                    }
                     m_session->acknowledgeFirstFrame();
                 }
                 // A previously rendered preview is not evidence that the
@@ -481,8 +536,20 @@ public:
                 if (m_finalFrameMs < 0. && m_presentationCompleteAt >= 0.
                         && m_viewWidget && m_viewWidget->isVisible()
                         && (m_guiDoc->finalMappedCount() > 0
-                            || !m_guiDoc->graphicsBoundingBox().IsVoid()))
+                            || !m_guiDoc->graphicsBoundingBox().IsVoid())) {
                     m_finalFrameMs = elapsedMs(m_session->start);
+                    try {
+                        QJsonObject event;
+                        event["event"] = "final_model_frame";
+                        event["final_frame_ms"] = m_finalFrameMs;
+                        event["exact_instances"] = double(m_guiDoc->finalMappedCount());
+                        if (m_diagnostics)
+                            m_diagnostics->emitEvent(std::move(event));
+                    }
+                    catch (...) {
+                        // Keep the observed frame even if diagnostics fail.
+                    }
+                }
             }));
             break;
         }
@@ -523,12 +590,14 @@ public:
                     + QString::number(doc->identifier()) + ".events.jsonl";
         }
         const QString diagnosticLog = m_diagnosticLogPath;
+        m_diagnostics = std::make_shared<LoadingDiagnostics>(diagnosticLog, path, session->start);
+        const auto diagnosticSink = m_diagnostics;
         const bool progressive = m_progressive;
         const bool cacheEnabled = m_cacheEnabled && params->format == IO::Format_STEP;
         const std::size_t meshWorkers = previewWorkerCount();
         m_taskId = context->taskMgr()->newTask([=](TaskProgress* progress) {
             const auto canceled = [=] { return session->canceled.load() || progress->isAbortRequested(); };
-            LoadingDiagnostics diagnostics(diagnosticLog, path, session->start);
+            LoadingDiagnostics& diagnostics = *diagnosticSink;
             std::unique_ptr<PreviewCache::Writer> cacheWriter;
             std::mutex cacheWriterMutex;
             bool cacheWriterUnavailable = false;
@@ -694,8 +763,25 @@ public:
                         .setTransferDiagnostic([&](MessageType type, std::string_view message) {
                             diagnostics.emitMessage(type, message);
                         })
-                        .setStageFinished([=](IO::System::ImportStage stage, double ms) {
+                        .setStageFinished([session, diagnosticSink](IO::System::ImportStage stage, double ms) noexcept {
                             session->stageMs[std::size_t(stage)] += ms;
+                            try {
+                                QJsonObject event;
+                                event["event"] = "import_stage_finished";
+                                switch (stage) {
+                                case IO::System::ImportStage::Read: event["stage"] = "read"; break;
+                                case IO::System::ImportStage::Transfer: event["stage"] = "transfer"; break;
+                                case IO::System::ImportStage::PostProcess: event["stage"] = "post_process"; break;
+                                case IO::System::ImportStage::Publish: event["stage"] = "publish"; break;
+                                }
+                                event["duration_ms"] = ms;
+                                addMemoryDiagnostic(event);
+                                diagnosticSink->emitEvent(std::move(event));
+                            }
+                            catch (...) {
+                                // The stage callback runs from a timer destructor,
+                                // including during exception unwinding.
+                            }
                         })
                         .setTransferCompleted([&](const NCollection_Sequence<TDF_Label>& labels, const IO::Reader& reader) {
                             if (!finishPreviewWork()) {
@@ -730,9 +816,81 @@ public:
                             }
                             const auto computeFinal = [&] {
                                 const auto start = Clock::now();
-                                const auto result = ProgressiveMesh::computeFinal(label, meshing, subProgress, canceled);
-                                session->finalMeshMs += elapsedMs(start);
-                                return result;
+                                const auto callIndex = ++session->finalMeshCalls;
+                                QJsonObject event;
+                                event["event"] = "final_mesh_started";
+                                event["mesh_call_index"] = double(callIndex);
+                                addMemoryDiagnostic(event);
+                                diagnostics.emitEvent(std::move(event));
+                                ProgressiveMesh::FinalMeshSettings execution;
+                                execution.observer = [&](const ProgressiveMesh::FinalMeshEvent& data) {
+                                    QJsonObject observation;
+                                    switch (data.phase) {
+                                    case ProgressiveMesh::FinalMeshPhase::PlanReady:
+                                        observation["event"] = "final_mesh_plan";
+                                        break;
+                                    case ProgressiveMesh::FinalMeshPhase::BatchStarted:
+                                        observation["event"] = "final_mesh_batch_started";
+                                        break;
+                                    case ProgressiveMesh::FinalMeshPhase::BatchFinished:
+                                        observation["event"] = "final_mesh_batch_finished";
+                                        break;
+                                    }
+                                    observation["mesh_call_index"] = double(callIndex);
+                                    observation["strategy"] = data.strategy == ProgressiveMesh::FinalMeshStrategy::TopologyBatches
+                                            ? "topology-batches" : "whole-root-relative";
+                                    observation["face_budget"] = double(execution.faceBudget);
+                                    observation["edge_budget"] = double(execution.edgeBudget);
+                                    observation["budgets_are_soft"] = true;
+                                    observation["topology_counts_available"] = data.topologyCountsAvailable;
+                                    const auto count = [&](std::size_t value) {
+                                        return data.topologyCountsAvailable ? QJsonValue(double(value)) : QJsonValue(QJsonValue::Null);
+                                    };
+                                    observation["unique_faces"] = count(data.uniqueFaces);
+                                    observation["unique_edges"] = count(data.uniqueEdges);
+                                    observation["components"] = count(data.components);
+                                    observation["max_component_faces"] = count(data.maxComponentFaces);
+                                    observation["max_component_edges"] = count(data.maxComponentEdges);
+                                    observation["batch_count"] = double(data.batchCount);
+                                    observation["batch_index"] = double(data.batchIndex);
+                                    observation["batch_faces"] = count(data.batchFaces);
+                                    observation["batch_edges"] = count(data.batchEdges);
+                                    observation["duration_ms"] = data.elapsedMs;
+                                    observation["aborted"] = data.aborted;
+                                    observation["failed"] = data.failed;
+                                    addMemoryDiagnostic(observation);
+                                    if (data.phase == ProgressiveMesh::FinalMeshPhase::PlanReady)
+                                        session->finalMeshPlans.append(observation);
+                                    diagnostics.emitEvent(std::move(observation));
+                                };
+                                const auto recordFinished = [&](ProgressiveMesh::Result result, bool failed) noexcept {
+                                    const double durationMs = elapsedMs(start);
+                                    session->finalMeshMs += durationMs;
+                                    try {
+                                        QJsonObject completed;
+                                        completed["event"] = "final_mesh_finished";
+                                        completed["mesh_call_index"] = double(callIndex);
+                                        completed["duration_ms"] = durationMs;
+                                        completed["completed"] = !failed && result == ProgressiveMesh::Result::Completed;
+                                        completed["aborted"] = !failed && result == ProgressiveMesh::Result::Aborted;
+                                        completed["failed"] = failed;
+                                        addMemoryDiagnostic(completed);
+                                        diagnostics.emitEvent(std::move(completed));
+                                    }
+                                    catch (...) {
+                                        // Diagnostics must not mask the original meshing
+                                        // exception or turn a successful mesh into a failure.
+                                    }
+                                };
+                                try {
+                                    const auto result = ProgressiveMesh::computeFinal(label, meshing, subProgress, canceled, &execution);
+                                    recordFinished(result, false);
+                                    return result;
+                                }
+                                catch (...) {
+                                    recordFinished(ProgressiveMesh::Result::Aborted, true);
+                                    throw;
+                                }
                             };
                             if (session->cacheHit || previewedDuringConversion) {
                                 if (computeFinal() == ProgressiveMesh::Result::Aborted)
@@ -1074,6 +1232,8 @@ private:
         json["preview_queue_wait_ms"] = m_session->queueWaitMs;
         json["first_frame_handoff_ms"] = m_session->firstFrameWaitMs;
         json["conversion_preview_ms"] = m_session->conversionPreviewMs;
+        json["final_mesh_calls"] = double(m_session->finalMeshCalls);
+        json["final_mesh_plans"] = m_session->finalMeshPlans;
         json["bulk_final_mesh_ms"] = m_session->finalMeshMs;
         json["cache_snapshot_ms"] = m_session->cacheSnapshotMs;
         const auto& meshStats = m_session->meshStatistics;
@@ -1160,6 +1320,7 @@ private:
     QString m_reportPath;
     QString m_diagnosticLogPath;
     std::shared_ptr<LoadingSession> m_session;
+    std::shared_ptr<LoadingDiagnostics> m_diagnostics;
     GuiDocument* m_guiDoc = nullptr;
     QTimer* m_timer = nullptr;
     QPointer<QWidget> m_viewWidget;

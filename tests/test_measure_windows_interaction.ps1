@@ -11,9 +11,22 @@ if ($errors.Count -gt 0) { throw ($errors | Out-String) }
 foreach ($function in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
     Invoke-Expression $function.Extent.Text
 }
+$packageSource = Join-Path $PSScriptRoot '../scripts/package-windows-progressive.ps1'
+$packageAst = [System.Management.Automation.Language.Parser]::ParseFile($packageSource, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { throw ($errors | Out-String) }
+$diagnosticGate = @($packageAst.FindAll({ param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-PreviewDiagnosticEvents'
+}, $true))
+if ($diagnosticGate.Count -ne 1) { throw 'Missing release loading-event verification function.' }
+Invoke-Expression $diagnosticGate[0].Extent.Text
 
 function Assert-Equal($Actual, $Expected, [string]$Message) {
     if ($Actual -ne $Expected) { throw "$Message (actual=$Actual; expected=$Expected)" }
+}
+function Assert-Rejected([scriptblock]$Action, [string]$Message) {
+    try { & $Action }
+    catch { return }
+    throw $Message
 }
 
 $temporary = Join-Path ([IO.Path]::GetTempPath()) ('mayo-measurement-test-' + [Guid]::NewGuid().ToString('N'))
@@ -118,6 +131,106 @@ try {
     Assert-Equal $fallbackHotspots.source 'process-log-without-event-clock' 'Plain process-log fallback must be explicit'
     Assert-Equal $fallbackHotspots.products[0].start_elapsed_ms $null 'Plain process logs must not fabricate clock values'
 
+    $eventReportPath = Join-Path $temporary 'immediate.json'
+    $eventPath = "$eventReportPath.events.jsonl"
+    $virtualModelPath = Join-Path $temporary 'not-opened.step'
+    $eventReport = [pscustomobject]@{
+        schema = 1; status = 'complete'; progressive = $true; file = $virtualModelPath; diagnostic_log = $eventPath
+        total_ms = 84.0; first_frame_ms = 25.0; final_frame_ms = 81.0; final_frame_status = 'observed'
+        ready_ms = 82.0; full_frame_ready_ms = 82.0; geometry_complete_ms = 40.0
+        geometry_completed_at_first_frame = 1; geometry_total_products = 64; first_frame_before_geometry_complete = $true
+        exact_instances = 512; preview_instances = 512; preview_cache_hit = $false
+        read_ms = 10.0; transfer_ms = 34.0; mesh_ms = 30.0; bulk_final_mesh_ms = 24.0; final_mesh_calls = 1
+    }
+    $timeline = @(
+        @{ event = 'load_started'; elapsed_ms = 0.0; file = $virtualModelPath },
+        @{ event = 'import_stage_finished'; elapsed_ms = 11.0; stage = 'read'; duration_ms = 10.0 },
+        @{ event = 'first_model_frame'; elapsed_ms = 25.1; first_frame_ms = 25.0
+            geometry_completed_at_first_frame = 1; geometry_total_products = 64
+            before_geometry_complete_at_observation = $true; preview_instances = 8; exact_instances = 0 },
+        @{ event = 'import_stage_finished'; elapsed_ms = 45.0; stage = 'transfer'; duration_ms = 34.0 },
+        @{ event = 'final_mesh_started'; elapsed_ms = 46.0; mesh_call_index = 1 },
+        @{ event = 'final_mesh_plan'; elapsed_ms = 47.0; mesh_call_index = 1; strategy = 'whole-root-relative' },
+        @{ event = 'final_mesh_finished'; elapsed_ms = 70.1; mesh_call_index = 1; duration_ms = 24.0
+            completed = $true; failed = $false; aborted = $false },
+        @{ event = 'import_stage_finished'; elapsed_ms = 76.0; stage = 'post_process'; duration_ms = 30.0 },
+        @{ event = 'import_stage_finished'; elapsed_ms = 78.0; stage = 'publish'; duration_ms = 1.0 },
+        @{ event = 'final_model_frame'; elapsed_ms = 81.1; final_frame_ms = 81.0; exact_instances = 512 }
+    )
+    $eventReport | ConvertTo-Json -Depth 8 | Set-Content $eventReportPath -Encoding UTF8
+    $timeline | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content $eventPath -Encoding UTF8
+    Assert-PreviewDiagnosticEvents $eventReportPath -SaveEvidence
+    $verifiedEvents = Get-Content "$eventReportPath.events-verified.json" -Raw | ConvertFrom-Json
+    Assert-Equal $verifiedEvents.passed $true 'Whole-root final mesh must pass the same event gate'
+    Assert-Equal $verifiedEvents.final_mesh_pairs.Count 1 'Release proof must retain each final mesh call'
+    $immediate = Get-ImmediateLoadingSummary (Get-JsonLines $eventPath).events $eventReport
+    Assert-Equal $immediate.first_frame_ms 25.0 'Use observed frame payload, not its later emission timestamp'
+    Assert-Equal $immediate.final_frame_ms 81.0 'Final frame must preserve its own observed payload'
+    Assert-Equal $immediate.report_consistency 'available-fields-agree' 'Current event/report fields must agree'
+    Assert-Equal $immediate.report_state_ready_ms 82.0 'Report readiness must remain a separate endpoint'
+    Assert-Equal $immediate.import_stages.Count 4 'All four import stages must remain available'
+    Assert-Equal $immediate.finished_final_mesh_duration_ms 24.0 'Only explicit completed-call duration is summarized'
+
+    # A process can stop after the first frame and a final mesh start. This must
+    # retain the frame without manufacturing a mesh completion or ready report.
+    $timeline[0..4] | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content $eventPath -Encoding UTF8
+    $interrupted = Get-ImmediateLoadingSummary (Get-JsonLines $eventPath).events
+    Assert-Equal $interrupted.first_frame_ms 25.0 'Interrupted imports must retain an observed first frame'
+    Assert-Equal $interrupted.final_mesh_unfinished_calls 1 'Unfinished mesh calls must remain visible'
+    Assert-Equal $interrupted.final_mesh_pairs[0].duration_ms $null 'Unfinished mesh duration must remain null'
+    Assert-Equal $interrupted.final_mesh_pairs[0].completed $null 'Unfinished mesh must not imply a measured failed return'
+    Assert-Equal $interrupted.report_state_ready_ms $null 'First frame cannot replace missing ready'
+    Assert-Equal $interrupted.report_full_frame_ready_ms $null 'First frame cannot replace missing complete-model frame'
+    Assert-Equal $interrupted.report_consistency 'report-unavailable' 'Interrupted logs must identify the absent report'
+    Assert-Rejected { Assert-PreviewDiagnosticEvents $eventReportPath } 'A completed-report release gate must reject missing stage/mesh completion'
+    $retained = Get-StepHotspotSummary $eventPath $processLog
+    Assert-Equal $retained.loading_progress.first_frame_ms 25.0 'Hotspot export must retain immediate progress independently of product timing support'
+    $timeline | Where-Object { $_.event -ne 'final_mesh_finished' } |
+        ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content $eventPath -Encoding UTF8
+    Assert-Rejected { Assert-PreviewDiagnosticEvents $eventReportPath } 'A complete stage list cannot replace a missing final mesh finish'
+
+    $timeline | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content $eventPath -Encoding UTF8
+    $eventReport.first_frame_ms = 26.0
+    $eventReport | ConvertTo-Json -Depth 8 | Set-Content $eventReportPath -Encoding UTF8
+    Assert-Equal (Get-ImmediateLoadingSummary (Get-JsonLines $eventPath).events $eventReport).report_consistency 'conflict' 'A mismatched frame clock must be reported'
+    Assert-Rejected { Assert-PreviewDiagnosticEvents $eventReportPath } 'Release gate must reject report/frame mismatch'
+    $eventReport.first_frame_ms = 25.0
+    $eventReport | ConvertTo-Json -Depth 8 | Set-Content $eventReportPath -Encoding UTF8
+    $timeline[6].mesh_call_index = 2
+    $timeline | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content $eventPath -Encoding UTF8
+    $wrongPair = Get-ImmediateLoadingSummary (Get-JsonLines $eventPath).events $eventReport
+    Assert-Equal $wrongPair.final_mesh_unfinished_calls 1 'A different call index cannot close an in-flight final mesh'
+    Assert-Rejected { Assert-PreviewDiagnosticEvents $eventReportPath } 'Release gate must reject unmatched final mesh call indices'
+    $timeline[6].mesh_call_index = 1
+    $timeline[6].failed = $true
+    $timeline | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content $eventPath -Encoding UTF8
+    Assert-Rejected { Assert-PreviewDiagnosticEvents $eventReportPath } 'A complete report must reject a failed final mesh event'
+    $timeline[6].failed = $false
+    foreach ($invalidIndex in @($true, '1', 1.5)) {
+        $timeline[6].mesh_call_index = $invalidIndex
+        $timeline | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content $eventPath -Encoding UTF8
+        Assert-Rejected { Assert-PreviewDiagnosticEvents $eventReportPath } 'Final mesh call indices must be positive numeric integers without coercion'
+        Assert-Equal (Get-ImmediateLoadingSummary (Get-JsonLines $eventPath).events $eventReport).final_mesh_unfinished_calls 1 'Invalid index types must not close a mesh call in the local summary'
+    }
+    $timeline[6].mesh_call_index = 1
+
+    # An actual warm preview may be rendered before the product total is known.
+    # Preserve this zero observation while allowing a later nonzero report total.
+    $timeline[2].geometry_total_products = 0
+    $timeline[2].geometry_completed_at_first_frame = 0
+    $timeline[2].before_geometry_complete_at_observation = $false
+    $eventReport.preview_cache_hit = $true
+    $eventReport.geometry_completed_at_first_frame = 0
+    $eventReport.first_frame_before_geometry_complete = $false
+    $timeline[5].strategy = 'topology-batches'
+    $eventReport | ConvertTo-Json -Depth 8 | Set-Content $eventReportPath -Encoding UTF8
+    $timeline | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content $eventPath -Encoding UTF8
+    Assert-PreviewDiagnosticEvents $eventReportPath
+    Assert-Equal (Get-ImmediateLoadingSummary (Get-JsonLines $eventPath).events $eventReport).first_model_frame.geometry_total_products 0 'Warm summary must not backfill a later product count'
+    $oldEvents = Get-ImmediateLoadingSummary -Events @() -LoadingReport $eventReport
+    Assert-Equal $oldEvents.status 'not-supported-or-events-unavailable' 'Older releases do not have the new event schema'
+    Assert-Equal $oldEvents.first_frame_ms $null 'Older logs cannot manufacture immediate events from the final report'
+
     $results = @(
         [pscustomobject]@{ version = 'current'; round = 1; cache_phase = 'cold'; exit_code = 0; loading = [pscustomobject]@{ status = 'complete'; first_frame_ms = 100; ready_ms = 200; cache_hit = $false } },
         [pscustomobject]@{ version = 'current'; round = 2; cache_phase = 'cold'; exit_code = 0; loading = [pscustomobject]@{ status = 'complete'; first_frame_ms = 120; ready_ms = 220; cache_hit = $false } },
@@ -138,7 +251,7 @@ try {
     Assert-Equal (Get-PreviewCacheHit ([pscustomobject]@{ preview_cache_hit = $false; cache_hit = $true })) $false 'Production cache-hit field must take precedence'
     Assert-Equal $warm.process_cpu_ms $null 'Unsupported metrics must remain null'
     Assert-Equal (Quote-NativeArgument 'D:\private model\large.step') '"D:\private model\large.step"' 'Native path quoting must remain compatible'
-    Write-Host 'Measurement summary regressions passed: endpoint statistics, deduplicated redraws, STEP hotspots, incomplete logs, cold/warm admission and old-format compatibility.'
+    Write-Host 'Measurement summary regressions passed: endpoint statistics, deduplicated redraws, STEP hotspots, immediate frames/stages, paired final mesh, interrupted logs, cold/warm admission and old-format compatibility.'
 }
 finally {
     Remove-Item $temporary -Recurse -Force

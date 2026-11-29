@@ -212,7 +212,7 @@ function Get-ComparisonBaselineConfiguration([string]$Tag) {
     }
 }
 
-function Assert-PreviewDiagnosticEvents([string]$ReportPath, [long]$EmptyProductEntity = 0) {
+function Assert-PreviewDiagnosticEvents([string]$ReportPath, [long]$EmptyProductEntity = 0, [switch]$SaveEvidence) {
     $eventsPath = "$ReportPath.events.jsonl"
     if (!(Test-Path $eventsPath)) { throw "Missing immediate loading diagnostics: $eventsPath" }
     $events = @(Get-Content $eventsPath | Where-Object { ![string]::IsNullOrWhiteSpace($_) } |
@@ -221,10 +221,17 @@ function Assert-PreviewDiagnosticEvents([string]$ReportPath, [long]$EmptyProduct
     if ($events[0].event -ne 'load_started' -or [string]::IsNullOrWhiteSpace($events[0].file)) {
         throw "Loading diagnostics did not record the source at startup: $eventsPath"
     }
+    $isNonnegativeNumber = { param($value)
+        ($value -is [int] -or $value -is [long] -or $value -is [double] -or $value -is [decimal]) `
+            -and ![double]::IsNaN([double]$value) -and ![double]::IsInfinity([double]$value) -and $value -ge 0
+    }
+    $lastElapsed = -1.0
     foreach ($event in $events) {
-        if ($null -eq $event.elapsed_ms -or $event.elapsed_ms -lt 0 -or [string]::IsNullOrWhiteSpace($event.event)) {
+        if (!(& $isNonnegativeNumber $event.elapsed_ms) -or $event.elapsed_ms -lt $lastElapsed `
+            -or [string]::IsNullOrWhiteSpace($event.event)) {
             throw "Invalid immediate loading event: $eventsPath"
         }
+        $lastElapsed = [double]$event.elapsed_ms
     }
     $messages = @($events | Where-Object { $_.PSObject.Properties['message'] })
     $fallbacks = @($messages | Where-Object { ([string]$_.message).Contains('[STEP preview fallback]') })
@@ -238,6 +245,135 @@ function Assert-PreviewDiagnosticEvents([string]$ReportPath, [long]$EmptyProduct
     }
     elseif ($skips.Count -ne 0) {
         throw "The ordinary GUI fixture unexpectedly skipped an empty root: $eventsPath"
+    }
+
+    $report = Get-Content $ReportPath -Raw | ConvertFrom-Json
+    if ($report.status -ne 'complete' -or !(& $isNonnegativeNumber $report.total_ms) `
+        -or $lastElapsed -gt $report.total_ms + 0.001 `
+        -or [IO.Path]::GetFullPath($events[0].file) -ne [IO.Path]::GetFullPath($report.file) `
+        -or [string]::IsNullOrWhiteSpace($report.diagnostic_log) `
+        -or [IO.Path]::GetFileName($report.diagnostic_log) -ne [IO.Path]::GetFileName($eventsPath)) {
+        throw "Immediate diagnostics do not belong to this completed loading session: $eventsPath"
+    }
+    # The recorded directory belongs to the producer's runner; artifacts may be
+    # downloaded elsewhere. Match the sidecar name and its actual payload above.
+    $firstFrames = @($events | Where-Object event -eq 'first_model_frame')
+    if ($firstFrames.Count -ne 1) { throw "Expected one immediate first rendered model frame: $eventsPath" }
+    $first = $firstFrames[0]
+    foreach ($field in @('first_frame_ms', 'geometry_completed_at_first_frame', 'geometry_total_products',
+        'preview_instances', 'exact_instances')) {
+        if (!(& $isNonnegativeNumber $first.$field)) { throw "Invalid first-frame field $field`: $eventsPath" }
+    }
+    foreach ($field in @('geometry_completed_at_first_frame', 'geometry_total_products', 'preview_instances', 'exact_instances')) {
+        if ([double]$first.$field -ne [Math]::Floor([double]$first.$field)) {
+            throw "Nonintegral first-frame count $field`: $eventsPath"
+        }
+    }
+    if ([Math]::Abs($first.first_frame_ms - $report.first_frame_ms) -gt 0.001 `
+        -or $first.elapsed_ms + 0.001 -lt $first.first_frame_ms `
+        -or $first.geometry_completed_at_first_frame -ne $report.geometry_completed_at_first_frame `
+        -or $first.geometry_completed_at_first_frame -gt $first.geometry_total_products `
+        -or $first.geometry_total_products -gt $report.geometry_total_products `
+        -or (!$report.preview_cache_hit -and $first.geometry_total_products -ne $report.geometry_total_products) `
+        -or $first.preview_instances -gt $report.preview_instances -or $first.exact_instances -gt $report.exact_instances `
+        -or ($report.progressive -and $first.preview_instances + $first.exact_instances -le 0) `
+        -or $first.before_geometry_complete_at_observation -isnot [bool]) {
+        throw "Immediate first-frame clock or geometry counts disagree with the final report: $eventsPath"
+    }
+    # A warm cache can render before the STEP reader knows the product total.
+    # Only the observed count is frozen; do not replace an observed zero total
+    # with a count learned later, or compare this clock with interaction traces.
+    $beforeGeometryComplete = $first.before_geometry_complete_at_observation `
+        -and $null -ne $report.geometry_complete_ms -and $report.geometry_complete_ms -ge 0 `
+        -and $first.first_frame_ms -lt $report.geometry_complete_ms
+    if ([bool]$report.first_frame_before_geometry_complete -ne [bool]$beforeGeometryComplete) {
+        throw "Immediate first-frame completion boundary disagrees with the final report: $eventsPath"
+    }
+    $finalFrames = @($events | Where-Object event -eq 'final_model_frame')
+    if ($report.final_frame_status -eq 'observed') {
+        if ($finalFrames.Count -ne 1) { throw "Expected one immediate complete-model frame: $eventsPath" }
+        $final = $finalFrames[0]
+        if (!(& $isNonnegativeNumber $final.final_frame_ms) `
+            -or [Math]::Abs($final.final_frame_ms - $report.final_frame_ms) -gt 0.001 `
+            -or $final.elapsed_ms + 0.001 -lt $final.final_frame_ms `
+            -or $final.final_frame_ms -lt $first.first_frame_ms `
+            -or $final.exact_instances -ne $report.exact_instances) {
+            throw "Immediate complete-model frame disagrees with the final report: $eventsPath"
+        }
+    }
+    elseif ($finalFrames.Count -ne 0) { throw "Unobserved final-frame report contradicts its immediate event: $eventsPath" }
+
+    $stages = @($events | Where-Object event -eq 'import_stage_finished')
+    $stageNames = @('read', 'transfer', 'post_process', 'publish')
+    if ($stages.Count -ne $stageNames.Count) { throw "Missing or duplicate import-stage events: $eventsPath" }
+    $stageReportFields = @{ read = 'read_ms'; transfer = 'transfer_ms'; post_process = 'mesh_ms' }
+    for ($index = 0; $index -lt $stageNames.Count; ++$index) {
+        $stage = $stages[$index]
+        if ($stage.stage -ne $stageNames[$index] -or !(& $isNonnegativeNumber $stage.duration_ms)) {
+            throw "Import-stage events are incomplete or out of order: $eventsPath"
+        }
+        if ($stageReportFields.ContainsKey($stage.stage)) {
+            $field = $stageReportFields[$stage.stage]
+            if (!(& $isNonnegativeNumber $report.$field) `
+                -or [Math]::Abs($stage.duration_ms - $report.$field) -gt 0.001) {
+                throw "Import-stage duration disagrees with $field`: $eventsPath"
+            }
+        }
+    }
+    # Worker Publish is distinct from GUI tree_publish_ms. It has no matching
+    # final duration field, so verify its presence/order without inventing one.
+    $meshPairs = New-Object 'System.Collections.Generic.List[object]'
+    $openMesh = $null
+    foreach ($event in $events) {
+        if ($event.event -eq 'final_mesh_started') {
+            if ($null -ne $openMesh) { throw "Overlapping final mesh starts: $eventsPath" }
+            if ($event.elapsed_ms -lt $stages[1].elapsed_ms) { throw "Final mesh began before transfer completed: $eventsPath" }
+            if (!(& $isNonnegativeNumber $event.mesh_call_index) -or $event.mesh_call_index -le 0 `
+                -or [Math]::Floor($event.mesh_call_index) -ne $event.mesh_call_index `
+                -or $event.mesh_call_index -ne ($meshPairs.Count + 1)) {
+                throw "Invalid final mesh call index: $eventsPath"
+            }
+            $openMesh = $event
+        }
+        elseif ($event.event -eq 'final_mesh_finished') {
+            if ($null -eq $openMesh -or $event.completed -isnot [bool] -or !$event.completed `
+                -or $event.failed -isnot [bool] -or $event.failed -or $event.aborted -isnot [bool] -or $event.aborted `
+                -or !(& $isNonnegativeNumber $event.mesh_call_index) -or $event.mesh_call_index -le 0 `
+                -or [Math]::Floor($event.mesh_call_index) -ne $event.mesh_call_index `
+                -or $event.mesh_call_index -ne $openMesh.mesh_call_index `
+                -or !(& $isNonnegativeNumber $event.duration_ms) -or $event.elapsed_ms -gt $stages[2].elapsed_ms) {
+                throw "Unmatched, incomplete or invalid final mesh completion: $eventsPath"
+            }
+            $meshPairs.Add([pscustomobject]@{
+                mesh_call_index = $openMesh.mesh_call_index
+                started_elapsed_ms = $openMesh.elapsed_ms; finished_elapsed_ms = $event.elapsed_ms
+                duration_ms = $event.duration_ms; completed = $event.completed; failed = $event.failed; aborted = $event.aborted
+            })
+            $openMesh = $null
+        }
+    }
+    if ($null -ne $openMesh -or ($report.progressive -and $meshPairs.Count -eq 0)) {
+        throw "A completed progressive run left final meshing unpaired: $eventsPath"
+    }
+    if ($report.progressive) {
+        $meshTotal = ($meshPairs | Measure-Object -Property duration_ms -Sum).Sum
+        if ($report.final_mesh_calls -ne $meshPairs.Count -or !(& $isNonnegativeNumber $report.bulk_final_mesh_ms) `
+            -or [Math]::Abs($meshTotal - $report.bulk_final_mesh_ms) -gt 0.001 `
+            -or $meshTotal -gt $stages[2].duration_ms + 0.001) {
+            throw "Final mesh durations disagree with the final stage report: $eventsPath"
+        }
+    }
+    # Whole-root and connected-component batches are both valid strategies.
+    # These gates require completed work, not a particular batching decision.
+    if ($SaveEvidence) {
+        @{
+            schema = 1; passed = $true; source = [IO.Path]::GetFullPath($eventsPath)
+            clock = 'Import-session steady clock; elapsed_ms is event emission and frame payload is actual observation'
+            event_count = $events.Count; first_model_frame = $first; final_model_frames = $finalFrames
+            import_stages = $stages; final_mesh_pairs = $meshPairs.ToArray()
+            final_mesh_pair_boundary = 'Outer computeFinal calls matched by mesh_call_index; strategy and batch count are not prescribed'
+            whole_root_or_batched_allowed = $true
+        } | ConvertTo-Json -Depth 8 | Set-Content "$ReportPath.events-verified.json" -Encoding utf8
     }
 }
 
@@ -343,7 +479,7 @@ function Invoke-PreviousReleaseComparison([string]$BaselineBin, [string]$Sample,
             if ($Mode -eq 'current') {
                 Assert-OptimizedLoadingStages $report
                 Assert-StreamingPreviewCache $report $false
-                Assert-PreviewDiagnosticEvents $reportPath
+                Assert-PreviewDiagnosticEvents $reportPath -SaveEvidence
             }
             return $report
         }
@@ -580,7 +716,7 @@ if ($Phase -eq 'Test') {
             $verified = Read-VerifiedLoadingReport $reportPath $fixture.instances ($mode -eq 'warm') $fixture.products
             Assert-OptimizedLoadingStages $verified
             Assert-StreamingPreviewCache $verified ($mode -eq 'warm')
-            Assert-PreviewDiagnosticEvents $reportPath
+            Assert-PreviewDiagnosticEvents $reportPath -SaveEvidence
             if ($mode -eq 'cold') { $coldReport = $verified }
             else { $warmReport = $verified }
         }
@@ -604,7 +740,7 @@ if ($Phase -eq 'Test') {
         $serialReport = Read-VerifiedLoadingReport $serialPath $fixture.instances $false $fixture.products
         Assert-OptimizedLoadingStages $serialReport
         Assert-StreamingPreviewCache $serialReport $false
-        Assert-PreviewDiagnosticEvents $serialPath
+        Assert-PreviewDiagnosticEvents $serialPath -SaveEvidence
         Assert-VerifiedPreviewConcurrency $coldReport $false
         Assert-VerifiedPreviewConcurrency $serialReport $true
         # Keep the legacy loading path as an end-to-end timing control. Its
@@ -639,7 +775,7 @@ if ($Phase -eq 'Test') {
         Assert-VerifiedPreviewConcurrency $emptyRootReport $false
         Assert-OptimizedLoadingStages $emptyRootReport
         Assert-StreamingPreviewCache $emptyRootReport $false
-        Assert-PreviewDiagnosticEvents $emptyRootPath $emptyRootFixture.emptyProductEntity
+        Assert-PreviewDiagnosticEvents $emptyRootPath $emptyRootFixture.emptyProductEntity -SaveEvidence
         # A deliberately loose guard against artificial scheduler delays. It
         # allows substantial progressive overhead and normal runner variation.
         $readyLimit = [Math]::Max(4.0 * [double]$legacyReport.ready_ms,
@@ -761,6 +897,8 @@ if ($Phase -eq 'Test') {
             previous_release_comparison = $previousReleaseComparison
             v5_release_comparison = $v5ReleaseComparison
             streaming_cache_format = 2; streaming_cache_gate_passed = $true
+            immediate_frame_events_passed = $true; import_stage_events_passed = $true
+            final_mesh_event_pairs_passed = $true
             graphics_test_driver = 'Mesa 26.1.7 (CI only, excluded from portable package)'
         } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $evidence 'gui-progressive-passed.json') -Encoding utf8
         @{
@@ -811,6 +949,8 @@ if ($guiProof.commit -ne $commit -or $guiProof.tag -ne $ReleaseTag -or $guiProof
     -or !$guiProof.preview_concurrency_passed -or !$guiProof.parallel_guard_passed `
     -or !$guiProof.empty_root_geometry_progress_passed `
     -or !$guiProof.streaming_cache_gate_passed -or $guiProof.streaming_cache_format -ne 2 `
+    -or !$guiProof.immediate_frame_events_passed -or !$guiProof.import_stage_events_passed `
+    -or !$guiProof.final_mesh_event_pairs_passed `
     -or $guiProof.empty_root_fixture.file -ne 'nested-512-empty-root.step' `
     -or $guiProof.empty_root_fixture.roots -ne 2 -or $guiProof.empty_root_fixture.geometryRoots -ne 1 `
     -or $guiProof.empty_root_fixture.emptyRoots -ne 1 -or $guiProof.empty_root_fixture.products -ne 64 `
@@ -892,7 +1032,11 @@ Copy-Item $progressiveSampleDirectory (Join-Path $samples 'progressive') -Recurs
 $licenses = Join-Path $stage 'licenses'
 New-Item $licenses -ItemType Directory | Out-Null
 Copy-Item (Join-Path $source 'LICENSE.txt') $stage
-Copy-Item (Join-Path $source 'docs/PROGRESSIVE_LOADING.md') $stage
+# Package the complete guide, not its repository-only compatibility link.
+$loadingGuide = Get-Content (Join-Path $source 'doc/progressive_step_loading.md') -Raw
+$loadingGuide.Replace('../.github/workflows/release_windows_progressive.yml',
+    "https://github.com/$env:GITHUB_REPOSITORY/blob/$commit/.github/workflows/release_windows_progressive.yml") |
+    Set-Content (Join-Path $stage 'PROGRESSIVE_LOADING.md') -Encoding utf8
 Copy-Item (Join-Path $source 'doc/3rdparty_licenses.md') $licenses
 function Copy-LicenseFiles([string]$Root, [string]$Destination) {
     foreach ($file in Get-ChildItem $Root -File -Recurse | Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|COPYRIGHT|NOTICE|OCCT_LGPL_EXCEPTION)([._-]|$)' }) {
@@ -938,6 +1082,8 @@ Mayo $ReleaseTag — Windows x64 渐进加载版
    初显使用临时轻量网格；完整几何和文档就绪后，切换为用户设置的正常精度和完整属性。
    STEP 完成几何和属性转换、转换回调返回后，销毁原始 reader 及其持有的解析和转换
    临时数据，再进入最终网格化。文档继续持有已转换的几何和属性；其他格式生命周期保持原样。
+   绝对精度的最终网格按完整拓扑分量顺序分批，各批复用整模型精度参数，批次结束后释放
+   临时网格数据；自定义相对精度保留整模型路径。共享拓扑和过大的连通分量都不拆开。
    首个零件显示后，程序按 CPU 自动选择预览网格工作线程，最多 4 个；后续转换和
    网格计算可重叠，多余工作不会无限堆积。CPU 占用和速度改善仍取决于模型。
 3. 加载过程中转动、缩放模型；观察画面是否响应，相机是否被后续零件反复拉回。
@@ -1030,6 +1176,11 @@ ready_ms 不等待完整模型的最后一帧绘制；新增 final_frame_ms 记�
 full_frame_ready_ms 为 ready_ms 与 final_frame_ms 的较大值。当前版自动退出必须观察到
 该完整帧。旧版未记录这些字段时显示不可用，不拿旧版 ready_ms 与新版完整帧耗时相除。
 bulk_final_mesh_ms、cache_snapshot_ms 分别记录最终网格计算与已有网格缓存快照准备。
+bulk_final_mesh_ms 保留历史字段名，包含新分批路径的完整最终网格操作；不要再加上各批
+嵌套计时。final_mesh_plans 保留各root调用的独立计划；面/边目标是分批预算而非RSS硬上限。
+首帧、最终帧、import_stage_finished 和 final_mesh_* 会实时写入 events.jsonl。
+每批记录当前/峰值内存和完成、取消、异常状态；缺少finish表示未完成，不补零耗时。
+采样脚本的 loading-progress.json 在最终报告缺失时仍保留这些已观察事件；完整就绪仍为未知。
 STEP reader 的析构现在发生在转换阶段末尾，因此其耗时计入 transfer_ms；比较各阶段
 耗时时应与逐产品转换计时分开看，完整就绪时间仍覆盖这项必要工作。
 progressive_redraws 记录加载调度发起的重绘，final_progressive_redraws 必须为 1，
@@ -1056,6 +1207,12 @@ package-smoke-passed.json 记录在独立打包目录中执行的 CLI 系统信�
     assimp = $false; mesa_bundled = $false; ctest_count = $regression.ctest_passed
     feature = 'progressive-loading'; mesh_quality = 'configured final quality'
     conversion_preview_quality = 'temporary VeryCoarse detached mesh'
+    final_mesh_absolute_strategy = 'sequential independent topology batches; unchanged whole-root parameters'
+    final_mesh_relative_strategy = 'existing whole-root operation'
+    final_mesh_face_budget = 2048
+    final_mesh_edge_budget = 8192
+    final_mesh_budget_is_process_memory_limit = $false
+    live_loading_frame_and_stage_events = $true
     preview_worker_default = 'up to 4, reserve one core; single-core uses synchronous mode'
     interaction_trace_environment = 'MAYO_INTERACTION_TRACE_FILE'
     interaction_trace_schema = 1

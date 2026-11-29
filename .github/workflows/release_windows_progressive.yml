@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feat/progressive-loading
+      - feature/progressive7-mesh-batches
       - release/progressive-loading
     tags:
       - 'v*-progressive.*'
@@ -12,7 +13,7 @@ on:
       release_tag:
         description: 'New progressive-loading release tag, or an unfinished draft'
         required: false
-        default: v0.11.0-progressive.6
+        default: v0.11.0-progressive.7
         type: string
       publish:
         description: 'Publish the verified Windows package as Latest in our fork'
@@ -75,7 +76,7 @@ jobs:
           }
           $isTagPush = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF.StartsWith('refs/tags/')
           $tag = if ($isTagPush) { $env:GITHUB_REF_NAME } else { $env:REQUESTED_TAG }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.11.0-progressive.6' }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.11.0-progressive.7' }
           if ($tag -notmatch '^v\d+\.\d+\.\d+-progressive\.\d+$') { throw 'Invalid progressive-loading release tag.' }
           $sha = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve source revision.' }
@@ -329,6 +330,10 @@ jobs:
           if (!$gui.streaming_cache_gate_passed -or $gui.streaming_cache_format -ne 2) {
             throw 'The version 2 streaming preview-cache gates did not pass.'
           }
+          if (!$gui.immediate_frame_events_passed -or !$gui.import_stage_events_passed `
+              -or !$gui.final_mesh_event_pairs_passed) {
+            throw 'Immediate frame, import-stage and paired final-mesh evidence did not pass.'
+          }
           if (!$gui.empty_root_geometry_progress_passed `
               -or $gui.empty_root_fixture.file -ne 'nested-512-empty-root.step' `
               -or $gui.empty_root_fixture.roots -ne 2 -or $gui.empty_root_fixture.geometryRoots -ne 1 `
@@ -435,7 +440,11 @@ jobs:
           $notes = @"
           ## Windows 渐进加载版
 
-          v6 本次更新：增加按 STEP 产品记录的转换耗时与操作阶段诊断，并把逐产品的重复 regularity 工作延后统一处理；移除相机旋转、平移和缩放中的隐式重复 redraw，由既有 Qt 绘制路径完成更新；将预览缓存改为 v2 流式写入和校验读取，分别限制文件、解码内存、队列和单个数据包，并记录无法保存或复用时的具体原因。不降低静态显示精度，完整 STEP 几何仍正常导入。
+          v7 本次更新：在使用绝对网格精度时，将互不共享拓扑的几何分组，依次生成最终网格，每组结束即释放其临时网格数据。各组复用整模型计算出的精度参数，共享拓扑保留在同一组，单个过大的连通分量也保持完整；自定义相对精度继续使用整模型处理路径。组内保留 OCCT 并行计算，最终文档结构和显示精度保持原设置。分组目标不是进程内存硬上限，实际占用和耗时以完整运行记录为准。
+
+          首帧、最终帧、已完成的导入阶段和每个最终网格批次现在立即写入诊断，包含实际时刻、批次规模、当前/峰值内存和结束状态。即使进程中途退出，也可保留已观察到的首帧和阶段，未完成时间仍标为未知。
+
+          继承 v6：按 STEP 产品记录转换耗时与操作阶段，把逐产品的重复 regularity 工作延后统一处理；移除相机旋转、平移和缩放中的隐式重复 redraw，由既有 Qt 绘制路径完成更新；预览缓存采用 v2 流式写入和校验读取，分别限制文件、解码内存、队列和单个数据包，并记录无法保存或复用时的具体原因。完整 STEP 几何仍正常导入。
 
           STEP 完成几何和属性转换、转换回调返回后，销毁原始 reader 及其持有的解析和转换临时数据，再进入最终网格化。文档继续持有已转换的几何和属性；其他格式的 reader 生命周期保持原样。
 

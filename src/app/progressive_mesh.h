@@ -9,6 +9,7 @@
 #include "../base/mesh_preview.h"
 
 #include <gsl/span>
+#include <cstddef>
 #include <functional>
 
 class TDF_Label;
@@ -23,6 +24,43 @@ struct ProgressiveMesh {
     // The callback may block to apply backpressure; it owns the moved snapshot.
     using Publish = std::function<bool(MeshPreview&&)>;
     using IsCanceled = std::function<bool()>;
+
+    enum class FinalMeshStrategy { TopologyBatches, WholeRootRelative };
+    enum class FinalMeshPhase { PlanReady, BatchStarted, BatchFinished };
+
+    // Synchronous, worker-thread diagnostics. No source shape or label escapes
+    // through this value. Callbacks may retain a copy; exceptions are ignored.
+    struct FinalMeshEvent {
+        FinalMeshPhase phase = FinalMeshPhase::PlanReady;
+        FinalMeshStrategy strategy = FinalMeshStrategy::TopologyBatches;
+        bool topologyCountsAvailable = false;
+        // Match OCCT's geometric face/edge discovery: face identity disregards
+        // top placement and orientation; edges in faces retain placement,
+        // while independent edges have their location reset by OCCT.
+        std::size_t uniqueFaces = 0;
+        std::size_t uniqueEdges = 0;
+        std::size_t components = 0;
+        std::size_t maxComponentFaces = 0;
+        std::size_t maxComponentEdges = 0;
+        std::size_t batchCount = 0;
+        std::size_t batchIndex = 0; // One-based for batch events, zero for plan.
+        std::size_t batchFaces = 0;
+        std::size_t batchEdges = 0;
+        // PlanReady: topology planning time. BatchStarted: zero.
+        // BatchFinished: temporary batch compound preparation plus complete
+        // mesher construction, execution and destruction (including failures).
+        double elapsedMs = 0;
+        bool aborted = false;
+        bool failed = false;
+    };
+
+    struct FinalMeshSettings {
+        // Soft budgets: a connected component is never split. An oversized
+        // component occupies its own batch. Zero is treated as one.
+        std::size_t faceBudget = 2048;
+        std::size_t edgeBudget = 8192;
+        std::function<void(const FinalMeshEvent&)> observer;
+    };
 
     // Ignores unbounded unmeshed faces and non-finite contributions, consistently
     // with the existing display protection for imported infinite STEP surfaces.
@@ -58,15 +96,19 @@ struct ProgressiveMesh {
         const IsCanceled& isCanceled = {}
     );
 
-    // Mesh the final source model in one OCCT operation. The original root
-    // determines the user's quality parameters. Unbounded unmeshed faces are
-    // excluded from the operation without removing them from the document;
-    // independent wire/edge geometry keeps its ordinary meshing behavior.
+    // Mesh the final source model in sequential batches of independent topology
+    // components. Shared underlying faces/edges/vertices stay in one component,
+    // and every batch uses the parameters computed once from the original root.
+    // A Relative setting retains the original single-operation path. Unbounded
+    // unmeshed faces are excluded without removing them from the source document;
+    // independent wire/edge geometry keeps its ordinary meshing behavior. Group
+    // construction does not collect presentation styles or assembly instances.
     static Result computeFinal(
         const TDF_Label& labelEntity,
         const BRepMeshingOptions& options,
         TaskProgress* progress,
-        const IsCanceled& isCanceled = {}
+        const IsCanceled& isCanceled = {},
+        const FinalMeshSettings* execution = nullptr
     );
 
     // Build detached, styled snapshots of geometry already meshed at its final
