@@ -12,7 +12,7 @@ on:
       release_tag:
         description: 'New progressive-loading release tag, or an unfinished draft'
         required: false
-        default: v0.11.0-progressive.1
+        default: v0.11.0-progressive.2
         type: string
       publish:
         description: 'Publish the verified Windows package as Latest in our fork'
@@ -71,7 +71,7 @@ jobs:
           }
           $isTagPush = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF.StartsWith('refs/tags/')
           $tag = if ($isTagPush) { $env:GITHUB_REF_NAME } else { $env:REQUESTED_TAG }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.11.0-progressive.1' }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.11.0-progressive.2' }
           if ($tag -notmatch '^v\d+\.\d+\.\d+-progressive\.\d+$') { throw 'Invalid progressive-loading release tag.' }
           $sha = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve source revision.' }
@@ -252,13 +252,18 @@ jobs:
           foreach ($mode in @('cold', 'warm')) {
             $report = $gui.$mode
             if ($report.status -ne 'complete' -or !$report.progressive -or $report.exact_instances -ne 512 `
-                -or $report.preview_instances -le 0 -or $null -eq $report.first_frame_ms) {
+                -or $report.preview_instances -le 0 -or $null -eq $report.first_frame_ms `
+                -or !$report.preview_before_worker_complete -or $null -eq $report.ready_ms) {
               throw "Actual GUI loading verification did not pass: $mode"
             }
           }
           if ($gui.cold.preview_cache_hit -or !$gui.cold.preview_cache_saved -or !$gui.warm.preview_cache_hit `
               -or $gui.legacy.status -ne 'complete' -or $gui.legacy.progressive) {
             throw 'GUI cache reuse or legacy loading control did not pass.'
+          }
+          $readyLimit = [Math]::Max(4.0 * [double]$gui.legacy.ready_ms, [double]$gui.legacy.ready_ms + 1500.0)
+          if (!$gui.scheduler_guard_passed -or $gui.cold.ready_ms -gt $readyLimit -or $gui.warm.ready_ms -gt $readyLimit) {
+            throw 'The same-run GUI scheduler regression guard did not pass.'
           }
           $expectedAssets = @(
             "mayo-$($env:RELEASE_TAG)-windows-x64-portable.zip",
@@ -301,7 +306,8 @@ jobs:
           源码提交：$env:RELEASE_COMMIT
           构建与测试：https://github.com/$env:GH_REPO/actions/runs/$env:GITHUB_RUN_ID
 
-          自动验证：全部 $($regression.ctest_passed) 个 CTest、实际 GUI 冷/热缓存加载 512 实例装配（预览、实际首帧、最终实例计数与缓存复用）、关闭渐进加载的对照、三种无限面 STEP 的显示模式截图与包围盒、显示前后 BREP 一致性，以及独立便携目录中的 STEP→BREP smoke test。
+          自动验证：全部 $($regression.ctest_passed) 个 CTest、实际 GUI 冷/热缓存加载 512 实例装配（后台任务完成前的实际预览首帧、最终实例计数与缓存复用）、关闭渐进加载的对照、三种无限面 STEP 的显示模式截图与包围盒、显示前后 BREP 一致性，以及独立便携目录中的 STEP→BREP smoke test。
+          同次运行还检查宽松的调度回退上限：渐进就绪时间不超过 max(旧路径的 4 倍, 旧路径 + 1500 ms)。此检查拦截额外调度等待，不保证所有工业模型加载更快；各阶段计时见 progressive-gui/timing-summary.json。
           verification.zip 保留测试证据。Mesa 仅用于 CI 图形测试，便携包使用本机显卡驱动；可选 Assimp 插件未启用。
 
           这是 mingisrookie/mayo 分支的可下载验证版本，并标记为该仓库的 Latest。工业大装配的实际加载速度和本机交互表现请按包内步骤验证。

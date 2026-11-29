@@ -77,14 +77,20 @@ function Read-VerifiedLoadingReport([string]$Path, [long]$ExpectedInstances, [bo
     if ($report.preview_instances -le 0) {
         throw "The GUI did not display any progressive preview instances: $Path"
     }
+    if (!$report.preview_before_worker_complete) {
+        throw "The GUI did not render a preview before its import worker completed: $Path"
+    }
+    if ($null -eq $report.ready_ms -or $report.ready_ms -lt 0) {
+        throw "The GUI did not report when the exact model became ready: $Path"
+    }
     if ([bool]$report.preview_cache_hit -ne $ExpectedCacheHit) {
         throw "Unexpected preview cache state: $Path"
     }
     if (!$ExpectedCacheHit -and !$report.preview_cache_saved) {
         throw "The cold GUI run did not save a reusable preview: $Path"
     }
-    # Record event ordering and durations without a machine-specific time limit.
-    # Small fixtures may finish their worker before the first window paint.
+    # Timing regression checks below compare the same public fixture on the same
+    # runner; these measurements are not a speed guarantee for industrial models.
     return $report
 }
 
@@ -214,8 +220,8 @@ if ($Phase -eq 'Test') {
             if ($mode -eq 'cold') { $coldReport = $verified }
             else { $warmReport = $verified }
         }
-        # Keep the legacy loading path as an end-to-end control. Timings are
-        # informative; its exact_instances counter is not a progressive counter.
+        # Keep the legacy loading path as an end-to-end timing control. Its
+        # exact_instances counter is not a progressive counter.
         $legacyPath = Join-Path $guiEvidence 'legacy.json'
         try {
             $env:MAYO_PROGRESSIVE_LOADING = '0'
@@ -225,12 +231,48 @@ if ($Phase -eq 'Test') {
         finally { $env:MAYO_PROGRESSIVE_LOADING = '1' }
         $legacyReport = Get-Content $legacyPath -Raw | ConvertFrom-Json
         if ($legacyReport.schema -ne 1 -or $legacyReport.status -ne 'complete' `
-            -or $legacyReport.progressive -or $legacyReport.occt_version -ne '7.9.3') {
+            -or $legacyReport.progressive -or $legacyReport.occt_version -ne '7.9.3' `
+            -or $null -eq $legacyReport.ready_ms -or $legacyReport.ready_ms -lt 0) {
             throw 'The legacy loading control did not complete successfully.'
+        }
+        # A deliberately loose guard against artificial scheduler delays. It
+        # allows substantial progressive overhead and normal runner variation.
+        $readyLimit = [Math]::Max(4.0 * [double]$legacyReport.ready_ms,
+            [double]$legacyReport.ready_ms + 1500.0)
+        $timings = @()
+        foreach ($entry in @(
+            @{ Name = 'cold'; Report = $coldReport },
+            @{ Name = 'warm'; Report = $warmReport },
+            @{ Name = 'legacy'; Report = $legacyReport }
+        )) {
+            $report = $entry.Report
+            $timings += [pscustomobject]@{
+                mode = $entry.Name; first_frame_ms = $report.first_frame_ms
+                ready_ms = $report.ready_ms; total_ms = $report.total_ms
+                worker_complete_ms = $report.worker_complete_ms
+                max_ui_batch_ms = $report.max_ui_batch_ms
+                preview_queue_wait_ms = $report.preview_queue_wait_ms
+                peak_memory_mib = [double]$report.process_peak_memory_bytes / 1MB
+            }
+            Write-Host ('GUI {0}: first frame {1:N2} ms; ready {2:N2} ms; worker {3:N2} ms; max UI batch {4:N2} ms; queue wait {5:N2} ms; peak memory {6:N1} MiB' -f `
+                $entry.Name, $report.first_frame_ms, $report.ready_ms, $report.worker_complete_ms,
+                $report.max_ui_batch_ms, $report.preview_queue_wait_ms, ([double]$report.process_peak_memory_bytes / 1MB))
+        }
+        Write-Host ('Scheduler regression limit for each progressive run: {0:N2} ms = max(4 * legacy ready, legacy ready + 1500 ms).' -f $readyLimit)
+        @{
+            commit = $commit; tag = $ReleaseTag; results = $timings
+            scheduler_ready_limit_ms = $readyLimit
+            guard = 'ready <= max(4 * legacy.ready_ms, legacy.ready_ms + 1500 ms)'
+        } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $guiEvidence 'timing-summary.json') -Encoding utf8
+        foreach ($entry in @(@{ Name = 'cold'; Report = $coldReport }, @{ Name = 'warm'; Report = $warmReport })) {
+            if ([double]$entry.Report.ready_ms -gt $readyLimit) {
+                throw "GUI $($entry.Name) loading exceeded the loose same-run scheduler regression limit ($($entry.Report.ready_ms) ms > $readyLimit ms)."
+            }
         }
         @{
             commit = $commit; tag = $ReleaseTag; fixture = $fixture
             cold = $coldReport; warm = $warmReport; legacy = $legacyReport
+            scheduler_guard_passed = $true; scheduler_ready_limit_ms = $readyLimit
             graphics_test_driver = 'Mesa 26.1.7 (CI only, excluded from portable package)'
         } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $evidence 'gui-progressive-passed.json') -Encoding utf8
         @{
@@ -273,7 +315,8 @@ if ($regression.commit -ne $commit -or $regression.tag -ne $ReleaseTag `
 $guiProofPath = Join-Path $evidence 'gui-progressive-passed.json'
 if (!(Test-Path $guiProofPath)) { throw 'The actual GUI cold/warm loading checks did not pass.' }
 $guiProof = Get-Content $guiProofPath -Raw | ConvertFrom-Json
-if ($guiProof.commit -ne $commit -or $guiProof.tag -ne $ReleaseTag -or $guiProof.fixture.instances -ne 512) {
+if ($guiProof.commit -ne $commit -or $guiProof.tag -ne $ReleaseTag -or $guiProof.fixture.instances -ne 512 `
+    -or !$guiProof.scheduler_guard_passed) {
     throw 'GUI evidence does not match this source revision and release tag.'
 }
 Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/cold.json') 512 $false | Out-Null
@@ -392,8 +435,11 @@ mayo.exe --loading-report first-open.json --quit-after-load samples\progressive\
 verification 目录记录本次全部 $($regression.ctest_passed) 个 CTest 的结果、三种无限面
 复现的五种显示状态截图、包围盒和显示前后 BREP 字节一致性。
 progressive-gui 记录实际 mayo.exe 对合成装配的首次/再次加载：均完成 512 个实例，
-均显示预览并捕获实际模型首帧，首次保存预览缓存、再次命中缓存；不使用固定性能阈值。
+均在后台任务完成前捕获实际预览首帧，首次保存预览缓存、再次命中缓存。
 legacy.json 记录关闭渐进加载后的完整加载对照；该模式不填充渐进显示的实例计数。
+timing-summary.json 记录同次运行的耗时对照。自动检查使用宽松的调度回退上限：
+每次渐进加载的就绪时间不超过 max(旧路径的 4 倍, 旧路径 + 1500 ms)。
+这用于拦截额外等待，不保证渐进模式总耗时更短，也不保证工业模型取得相同表现。
 CI 图形验证使用 Mesa；本便携包不含 Mesa opengl32.dll，使用机器的显卡驱动。
 package-smoke-passed.json 记录在独立打包目录中执行的 CLI 系统信息与 STEP→BREP 检查。
 真实工业模型的加载速度、显卡表现和交互体验仍需用上述步骤验证。

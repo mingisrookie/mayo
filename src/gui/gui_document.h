@@ -73,6 +73,9 @@ public:
     void setProgressiveViewBounds(const Bnd_Box& bounds);
     bool processPendingMappings(double timeBudgetMs = 8., size_t objectLimit = 32);
     bool hasPendingMappings() const;
+    // Call on every loading timer tick, including idle ticks, to publish accumulated graphics
+    // changes at most every 50 ms. The first visible geometry and completion refresh immediately.
+    void flushProgressiveUpdates(bool force = false);
     // Call after the source document's entity nodes have been published. Cleanup and selection
     // activation remain budgeted work for processPendingMappings().
     void endProgressiveLoading();

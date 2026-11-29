@@ -178,7 +178,7 @@ WidgetModelTree::WidgetModelTree(QWidget* widget)
 
     this->connectTreeModelDataChanged(true);
     m_populationTimer = new QTimer(this);
-    m_populationTimer->setInterval(16);
+    m_populationTimer->setInterval(1);
     QObject::connect(m_populationTimer, &QTimer::timeout, this, &WidgetModelTree::processPendingPopulation);
 }
 

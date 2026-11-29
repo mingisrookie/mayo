@@ -101,6 +101,7 @@ run if the first report says `preview_cache_saved: true`.
 | `presentation_cpu_ms`, `max_ui_batch_ms` | Time in the loading controller's UI work, including tree publication. Separate Qt tree-population callbacks and render events are not included. These fields are not a guarantee on all UI latency. |
 | `preview_cache_hit`, `preview_cache_saved` | Whether this load reused or saved a validated preview. |
 | `source_hash_ms`, `cache_read_ms`, `cache_write_ms` | Cache-related work; cache reads can include waiting for the bounded display queue. |
+| `preview_queue_wait_ms` | Cumulative worker time blocked by the bounded preview queue, including cache publication or live mesh publication. |
 | `preview_products`, `preview_instances`, `exact_instances` | Prepared preview product count, actually displayed preview occurrences, and mapped final objects. Final count is recorded for the progressive path. |
 | `peak_queued_preview_bytes` | Largest worker queue estimate. One oversized part may exceed the normal 32 MiB queue target. |
 | `process_peak_memory_bytes` | Process high-water memory, not memory attributable solely to this document. |
@@ -117,7 +118,7 @@ references to mutable source labels or original faces. Only the GUI thread
 creates or displays AIS objects. Final publication waits for the worker task to
 finish; close/cancel keeps the document alive until that handoff is safe.
 
-The producer queue has a target limit of 8 products / 32 MiB and wakes immediately
+The producer queue has a target limit of 64 products / 32 MiB and wakes immediately
 on cancellation. One larger product is permitted on an otherwise empty queue.
 Cache files are capped at 128 MiB each and the cache directory at approximately
 512 MiB. Invalid, corrupt, truncated or structurally unsafe data is rejected

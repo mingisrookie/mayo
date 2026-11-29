@@ -166,6 +166,9 @@ struct GuiDocument::ProgressiveLoadingData {
     bool active = true;
     bool finishing = false;
     bool cameraFitted = false;
+    bool updatesPending = false;
+    bool updateRequested = false;
+    std::chrono::steady_clock::time_point lastUpdate;
     Bnd_Box viewBounds;
     Bnd_Box previewBounds;
     std::deque<PreviewBatch> previews;
@@ -336,6 +339,7 @@ void GuiDocument::cancelProgressiveLoading()
     // leave the controller endlessly retrying the same preview on every timer tick.
     auto previewObjects = std::move(m_progressive->previewObjects);
     m_progressive->active = false;
+    m_progressive->updatesPending = false;
     m_progressive->previews.clear();
     m_progressive->mappings.clear();
     m_progressive->products.clear();
@@ -368,6 +372,26 @@ size_t GuiDocument::previewDisplayedCount() const
 size_t GuiDocument::finalMappedCount() const
 {
     return m_progressive ? m_progressive->mappedFinalObjects : 0;
+}
+
+void GuiDocument::flushProgressiveUpdates(bool force)
+{
+    if (!m_progressive || !m_progressive->updatesPending)
+        return;
+
+    auto& loading = *m_progressive;
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && loading.updateRequested && now - loading.lastUpdate < std::chrono::milliseconds(50))
+        return;
+
+    // Keep mapping batches independent of the render cadence. Software OpenGL redraws can be
+    // considerably more expensive than adding a whole batch of presentations to the scene.
+    loading.updatesPending = false;
+    loading.updateRequested = true;
+    loading.lastUpdate = now;
+    this->updateProgressiveView();
+    this->signalGraphicsBoundingBoxChanged.send(m_gfxBoundingBox);
+    m_gfxScene.redraw();
 }
 
 void GuiDocument::updateProgressiveView()
@@ -511,11 +535,8 @@ bool GuiDocument::processPendingMappings(double timeBudgetMs, size_t objectLimit
         }
     }
 
-    if (changed) {
-        this->updateProgressiveView();
-        this->signalGraphicsBoundingBoxChanged.send(m_gfxBoundingBox);
-        m_gfxScene.redraw();
-    }
+    if (changed)
+        loading.updatesPending = true;
 
     if (loading.finishing && !this->hasPendingMappings()) {
         loading.active = false;
@@ -523,9 +544,11 @@ bool GuiDocument::processPendingMappings(double timeBudgetMs, size_t objectLimit
         loading.products.clear();
         loading.finalObjects.clear();
         this->recomputeGraphicsBoundingBox();
-        this->signalGraphicsBoundingBoxChanged.send(m_gfxBoundingBox);
-        m_gfxScene.redraw();
+        loading.updatesPending = true;
+        this->flushProgressiveUpdates(true);
     }
+    else
+        this->flushProgressiveUpdates();
 
     return changed;
 }

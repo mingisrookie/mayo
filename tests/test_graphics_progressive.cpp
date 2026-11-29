@@ -21,6 +21,7 @@
 
 #include <QtTest/QtTest>
 
+#include <chrono>
 #include <memory>
 #include <vector>
 
@@ -243,6 +244,42 @@ void TestGraphics::GuiDocument_progressiveCameraFitOnce_test()
     fixture.guiDoc->endProgressiveLoading();
     drainMappings(fixture.guiDoc, 1);
     QCOMPARE(camera->Scale(), userScale);
+}
+
+void TestGraphics::GuiDocument_progressiveRefreshCoalescing_test()
+{
+    ProgressiveFixture fixture;
+    int redrawRequests = 0;
+    int boundsNotifications = 0;
+    ScopedSignalConnections<2> connections;
+    connections.add(fixture.guiDoc->graphicsScene()->signalRedrawRequested.connectSlot(
+        [&] { ++redrawRequests; }));
+    connections.add(fixture.guiDoc->signalGraphicsBoundingBoxChanged.connectSlot(
+        [&] { ++boundsNotifications; }));
+    fixture.guiDoc->addMeshPreview(makeTrianglePreview(16));
+
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    for (size_t i = 0; i < 16; ++i) {
+        QVERIFY(fixture.guiDoc->processPendingMappings(1000., 1));
+        if (i == 0)
+            QCOMPARE(redrawRequests, 1); // The first partial model is immediately visible.
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
+    // Use elapsed time rather than assuming a particular CPU speed. Additional tiny mapping
+    // batches must not force one paint each, even when the controller pumps them rapidly.
+    QVERIFY(redrawRequests <= 1 + elapsed.count() / 50);
+    QCOMPARE(boundsNotifications, redrawRequests);
+
+    fixture.guiDoc->flushProgressiveUpdates(true);
+    const int flushedRequests = redrawRequests;
+    fixture.guiDoc->flushProgressiveUpdates(true);
+    QCOMPARE(redrawRequests, flushedRequests); // No duplicate notification without changes.
+    fixture.guiDoc->endProgressiveLoading();
+    drainMappings(fixture.guiDoc, 1);
+    QVERIFY(!fixture.guiDoc->isProgressiveLoading());
+    QVERIFY(redrawRequests > flushedRequests); // Completion cannot leave the final frame stale.
+    QCOMPARE(boundsNotifications, redrawRequests);
 }
 
 } // namespace Mayo

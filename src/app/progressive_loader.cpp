@@ -176,6 +176,7 @@ struct LoadingSession {
     double sourceHashMs = 0.;
     double cacheReadMs = 0.;
     double cacheWriteMs = 0.;
+    double queueWaitMs = 0.;
     double workerMs = 0.;
     std::size_t products = 0;
     std::size_t triangles = 0;
@@ -192,11 +193,13 @@ struct LoadingSession {
         constexpr std::size_t byteLimit = 32 * 1024 * 1024;
         // One oversized product is allowed on an otherwise empty queue so a
         // complex single part cannot deadlock waiting for impossible capacity.
-        while (!previews.empty() && (previews.size() >= 8
+        while (!previews.empty() && (previews.size() >= 64
                 || queuedBytes + preview->estimatedBytes > byteLimit)) {
             if (canceled || TaskProgress::isAbortRequested(progress))
                 return false;
+            const auto waitStart = Clock::now();
             changed.wait_for(lock, std::chrono::milliseconds(20));
+            queueWaitMs += elapsedMs(waitStart);
         }
         if (canceled || TaskProgress::isAbortRequested(progress))
             return false;
@@ -215,6 +218,11 @@ struct LoadingSession {
         queuedBytes -= result->estimatedBytes;
         changed.notify_all();
         return result;
+    }
+
+    bool hasQueuedPreviews() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return !previews.empty();
     }
 
     void discardPreviews() {
@@ -427,6 +435,7 @@ public:
         }));
         context->taskMgr()->run(m_taskId, TaskAutoDestroy::Off);
         m_timer = new QTimer(this);
+        m_timer->setTimerType(Qt::PreciseTimer);
         m_timer->setInterval(16);
         QObject::connect(m_timer, &QTimer::timeout, this, [this] { this->tick(); });
         m_timer->start();
@@ -517,7 +526,8 @@ private:
             // Drain several cheap products in a frame, rather than artificially limiting
             // large assemblies to one product every 16 ms. Only one product may be queued
             // in the GUI at once, keeping the worker's memory backpressure effective.
-            for (size_t batches = 0; batches < 32 && elapsedMs(uiStart) < 8.; ++batches) {
+            constexpr size_t objectLimit = 256;
+            for (size_t batches = 0; batches < objectLimit && elapsedMs(uiStart) < 8.; ++batches) {
                 if (!m_guiDoc->hasPendingMappings()) {
                     auto preview = m_session->takePreview();
                     if (!preview)
@@ -527,19 +537,25 @@ private:
                     m_guiDoc->addMeshPreview(std::move(preview));
                 }
                 const size_t displayed = m_guiDoc->previewDisplayedCount() - initialCount;
-                if (displayed >= 32)
+                if (displayed >= objectLimit)
                     break;
-                m_guiDoc->processPendingMappings(std::max(0., 8. - elapsedMs(uiStart)), 32 - displayed);
+                m_guiDoc->processPendingMappings(std::max(0., 8. - elapsedMs(uiStart)), objectLimit - displayed);
                 if (m_guiDoc->hasPendingMappings())
                     break;
             }
         }
         else if (m_progressive && elapsedMs(uiStart) < 8.) {
-            m_guiDoc->processPendingMappings(8. - elapsedMs(uiStart), 32);
+            m_guiDoc->processPendingMappings(8. - elapsedMs(uiStart), 256);
         }
+        if (m_progressive)
+            m_guiDoc->flushProgressiveUpdates();
         const double uiMs = elapsedMs(uiStart);
         m_presentationCpuMs += uiMs;
         m_maxUiBatchMs = std::max(m_maxUiBatchMs, uiMs);
+        // Keep pending CPU work moving without imposing one rendered frame per small batch.
+        // The time budget still yields to navigation/paint events. Idle import polling stays
+        // at 16 ms so a slow file read does not spin the UI thread.
+        m_timer->setInterval(m_guiDoc->hasPendingMappings() || m_session->hasQueuedPreviews() ? 1 : 16);
 
         if (m_exactPublished && !m_guiDoc->isProgressiveLoading()) {
             bool hierarchyPending = false;
@@ -582,6 +598,7 @@ private:
         json["source_hash_ms"] = m_session->sourceHashMs;
         json["cache_read_ms"] = m_session->cacheReadMs;
         json["cache_write_ms"] = m_session->cacheWriteMs;
+        json["preview_queue_wait_ms"] = m_session->queueWaitMs;
         json["worker_complete_ms"] = m_session->workerMs;
         json["first_frame_ms"] = m_firstFrameMs >= 0. ? QJsonValue(m_firstFrameMs) : QJsonValue(QJsonValue::Null);
         json["preview_before_worker_complete"] = m_previewBeforeWorkerDone;
