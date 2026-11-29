@@ -166,6 +166,10 @@ struct LoadingSession {
     std::size_t peakQueuedBytes = 0;
     std::atomic<bool> canceled{false};
     std::atomic<bool> workerDone{false};
+    std::atomic<std::size_t> geometryTotal{0};
+    std::atomic<std::size_t> geometryCompleted{0};
+    std::atomic<double> geometryCompleteMs{-1.};
+    bool firstFrameRendered = false; // Protected by mutex, acknowledged by the UI.
     bool success = false;
     bool cacheHit = false;
     bool cacheSaved = false;
@@ -177,6 +181,8 @@ struct LoadingSession {
     double cacheReadMs = 0.;
     double cacheWriteMs = 0.;
     double queueWaitMs = 0.;
+    double firstFrameWaitMs = 0.;
+    double conversionPreviewMs = 0.;
     double workerMs = 0.;
     std::size_t products = 0;
     std::size_t triangles = 0;
@@ -207,6 +213,27 @@ struct LoadingSession {
         peakQueuedBytes = std::max(peakQueuedBytes, queuedBytes);
         previews.push_back(std::move(preview));
         return true;
+    }
+
+    void acknowledgeFirstFrame() {
+        std::lock_guard<std::mutex> lock(mutex);
+        firstFrameRendered = true;
+        changed.notify_all();
+    }
+
+    bool awaitFirstFrame(TaskProgress* progress) {
+        std::unique_lock<std::mutex> lock(mutex);
+        const auto waitStart = Clock::now();
+        // Startup backpressure gives the first completed product to the display
+        // before continuing conversion. This waits for a real paint, not a timer
+        // delay; minimized/unexposed views have a bounded fallback. Cancellation
+        // wakes the producer immediately. Later products use normal queue limits.
+        const auto deadline = waitStart + std::chrono::seconds(1);
+        while (!firstFrameRendered && !canceled && !TaskProgress::isAbortRequested(progress)
+                && Clock::now() < deadline)
+            changed.wait_for(lock, std::chrono::milliseconds(20));
+        firstFrameWaitMs += elapsedMs(waitStart);
+        return !canceled && !TaskProgress::isAbortRequested(progress);
     }
 
     PreviewPtr takePreview() {
@@ -284,6 +311,12 @@ public:
                         || (m_exactPublicationStarted && !m_guiDoc->graphicsBoundingBox().IsVoid()))) {
                     m_firstFrameMs = elapsedMs(m_session->start);
                     m_previewBeforeWorkerDone = !m_session->workerDone.load();
+                    m_geometryCompletedAtFirstFrame = m_session->geometryCompleted.load();
+                    const auto total = m_session->geometryTotal.load();
+                    m_firstFrameBeforeGeometryComplete = total > 0
+                            && m_geometryCompletedAtFirstFrame < total
+                            && m_session->geometryCompleteMs.load() < 0.;
+                    m_session->acknowledgeFirstFrame();
                 }
             }));
             break;
@@ -343,12 +376,45 @@ public:
                     session->cacheReadMs = elapsedMs(readStart);
                 }
                 if (!canceled()) {
+                    IO::Reader::PartialShapeCallback partialShape;
+                    IO::Reader::GeometryProgressCallback geometryProgress;
+                    if (progressive && !session->cacheHit) {
+                        geometryProgress = [=](std::size_t completed, std::size_t total) {
+                            session->geometryTotal.store(total);
+                            session->geometryCompleted.store(completed);
+                            if (total > 0 && completed == total)
+                                session->geometryCompleteMs.store(elapsedMs(session->start));
+                        };
+                        partialShape = [&](IO::Reader::PartialShape&& part) {
+                            if (canceled())
+                                return false;
+                            const auto previewStart = Clock::now();
+                            TaskProgress previewProgress(progress, 0., "Displaying converted part");
+                            MeshPreview preview = ProgressiveMesh::computeDetached(
+                                part.shape, part.instances, &previewProgress, canceled);
+                            session->conversionPreviewMs += elapsedMs(previewStart);
+                            if (canceled())
+                                return false;
+                            if (preview.shape.IsNull())
+                                return true;
+
+                            preview.productId = ++session->products;
+                            session->triangles += preview.triangleCount;
+                            session->instances += preview.instances.size();
+                            auto packet = std::make_shared<const MeshPreview>(std::move(preview));
+                            if (!session->enqueue(std::move(packet), progress))
+                                return false;
+                            return session->products != 1 || session->awaitFirstFrame(progress);
+                        };
+                    }
                     session->success = io->importInDocument(IO::System::ArgsImport()
                         .setTargetDocument(doc)
                         .setFilepath(path)
                         .setParametersProvider(params.get())
                         .setMessenger(AppModule::get())
                         .setTaskProgress(progress)
+                        .setPartialShape(std::move(partialShape))
+                        .setGeometryProgress(std::move(geometryProgress))
                         .setStageFinished([=](IO::System::ImportStage stage, double ms) {
                             session->stageMs[std::size_t(stage)] += ms;
                         })
@@ -364,16 +430,20 @@ public:
                             session->boundsReady = true;
                         })
                         .setEntityPostProcess([&](TDF_Label label, TaskProgress* subProgress) {
-                            if (!progressive || session->cacheHit) {
+                            const bool previewedDuringConversion = session->geometryTotal.load() > 0;
+                            if (!progressive || session->cacheHit
+                                    || (previewedDuringConversion && (!cacheAdmissible || cacheKey.isEmpty()))) {
                                 BRepMeshingUtils::compute(label, meshing, subProgress);
                                 return;
                             }
                             const auto result = ProgressiveMesh::compute(label, meshing, subProgress,
                                 [&](MeshPreview&& preview) {
-                                    preview.productId = ++session->products;
                                     preview.rootBounds = session->bounds;
-                                    session->triangles += preview.triangleCount;
-                                    session->instances += preview.instances.size();
+                                    if (!previewedDuringConversion) {
+                                        preview.productId = ++session->products;
+                                        session->triangles += preview.triangleCount;
+                                        session->instances += preview.instances.size();
+                                    }
                                     auto packet = std::make_shared<const MeshPreview>(std::move(preview));
                                     if (cacheAdmissible && !cacheKey.isEmpty()) {
                                         cacheBytes += packet->estimatedBytes;
@@ -384,6 +454,11 @@ public:
                                             cacheContents.clear();
                                         }
                                     }
+                                    // Early conversion snapshots are already visible. Build
+                                    // styled final-quality cache data without displaying a
+                                    // second copy of every occurrence in the current session.
+                                    if (previewedDuringConversion)
+                                        return !canceled();
                                     return session->enqueue(std::move(packet), progress);
                                 }, canceled);
                             if (result == ProgressiveMesh::Result::Aborted)
@@ -500,7 +575,7 @@ private:
         if (!m_boundsApplied) {
             std::lock_guard<std::mutex> lock(m_session->mutex);
             if (m_session->boundsReady) {
-                m_guiDoc->setProgressiveViewBounds(m_session->bounds);
+                m_guiDoc->setProgressiveViewBounds(m_session->bounds, true);
                 m_boundsApplied = true;
             }
         }
@@ -599,6 +674,15 @@ private:
         json["cache_read_ms"] = m_session->cacheReadMs;
         json["cache_write_ms"] = m_session->cacheWriteMs;
         json["preview_queue_wait_ms"] = m_session->queueWaitMs;
+        json["first_frame_handoff_ms"] = m_session->firstFrameWaitMs;
+        json["conversion_preview_ms"] = m_session->conversionPreviewMs;
+        json["geometry_total_products"] = double(m_session->geometryTotal.load());
+        json["geometry_completed_at_first_frame"] = double(m_geometryCompletedAtFirstFrame);
+        const double geometryCompleteMs = m_session->geometryCompleteMs.load();
+        json["geometry_complete_ms"] = geometryCompleteMs >= 0.
+                ? QJsonValue(geometryCompleteMs) : QJsonValue(QJsonValue::Null);
+        json["first_frame_before_geometry_complete"] = m_firstFrameBeforeGeometryComplete
+                && geometryCompleteMs >= 0. && m_firstFrameMs < geometryCompleteMs;
         json["worker_complete_ms"] = m_session->workerMs;
         json["first_frame_ms"] = m_firstFrameMs >= 0. ? QJsonValue(m_firstFrameMs) : QJsonValue(QJsonValue::Null);
         json["preview_before_worker_complete"] = m_previewBeforeWorkerDone;
@@ -668,6 +752,8 @@ private:
     bool m_finished = false;
     bool m_displayFailed = false;
     bool m_previewBeforeWorkerDone = false;
+    bool m_firstFrameBeforeGeometryComplete = false;
+    std::size_t m_geometryCompletedAtFirstFrame = 0;
     double m_firstFrameMs = -1.;
     double m_readyAt = -1.;
     double m_presentationCpuMs = 0.;

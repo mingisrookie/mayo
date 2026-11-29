@@ -45,8 +45,8 @@ struct MeshPreview {
     std::vector<FaceStyle> faceStyles;
     std::vector<Instance> instances;
 
-    // Finite bounds of the entire root, available with the first snapshot so
-    // fitting the camera need not jump whenever another component arrives.
+    // Finite display bounds. During STEP conversion these cover this product's
+    // occurrences; snapshots made after XDE transfer use the complete root bounds.
     Bnd_Box rootBounds;
     std::size_t triangleCount = 0;
     // Approximate retained CPU memory, useful for bounded queues/cache admission.

@@ -10,8 +10,15 @@
 #include "io_format.h"
 #include "messenger_client.h"
 
+#include <TopLoc_Location.hxx>
+#include <TopoDS_Shape.hxx>
 #include <gsl/span>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <utility>
+#include <vector>
 
 namespace Mayo {
 
@@ -26,6 +33,24 @@ namespace IO {
 //     - convert data in memory into Document object(service Reader::transfer())
 class Reader : public MessengerClient {
 public:
+    // A completed product emitted while other products are still being converted.
+    // The shape is a deep geometry/topology copy, owned exclusively by the callback;
+    // it contains no labels or mutable topology shared with the import document.
+    // World occurrence = shape.Moved(instances[i]), including shape.Location().
+    struct PartialShape {
+        TopoDS_Shape shape;
+        std::vector<TopLoc_Location> instances;
+        std::uint64_t productId = 0;
+        std::size_t completedProducts = 0;
+        std::size_t totalProducts = 0;
+    };
+    // Called on the importing thread between product conversions. Returning false
+    // cancels the transfer. Readers without partial conversion support ignore it.
+    using PartialShapeCallback = std::function<bool(PartialShape&&)>;
+    // Reports accepted product count before conversion, then completed products
+    // immediately after geometry conversion, before making any preview copy.
+    using GeometryProgressCallback = std::function<void(std::size_t completed, std::size_t total)>;
+
     virtual ~Reader() = default;
 
     // Reads file at path 'fp' into memory using indicator to report progress
@@ -42,6 +67,17 @@ public:
     // Conservative opt-in for persistent previews: true only when no external file can
     // affect this import. Queried after transfer, when all references have been resolved.
     virtual bool isSelfContained() const { return false; }
+
+    void setPartialShapeCallback(PartialShapeCallback fn) { m_partialShapeCallback = std::move(fn); }
+    void setGeometryProgressCallback(GeometryProgressCallback fn) { m_geometryProgressCallback = std::move(fn); }
+
+protected:
+    const PartialShapeCallback& partialShapeCallback() const { return m_partialShapeCallback; }
+    const GeometryProgressCallback& geometryProgressCallback() const { return m_geometryProgressCallback; }
+
+private:
+    PartialShapeCallback m_partialShapeCallback;
+    GeometryProgressCallback m_geometryProgressCallback;
 };
 
 // Abstract base class for all reader factories

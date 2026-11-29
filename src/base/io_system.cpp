@@ -168,6 +168,8 @@ void readFile(ImportTaskData& taskData, const System& ioSystem, const System::Ar
     }
 
     taskData.reader->setMessenger(&taskData.messenger);
+    taskData.reader->setPartialShapeCallback(args.partialShape);
+    taskData.reader->setGeometryProgressCallback(args.geometryProgress);
     if (args.parametersProvider) {
         taskData.reader->applyProperties(
             args.parametersProvider->findReaderParameters(taskData.fileFormat)
@@ -712,6 +714,18 @@ System::ArgsImport& System::ArgsImport::setTransferCompleted(
         std::function<void(const NCollection_Sequence<TDF_Label>&, const Reader&)> fn)
 {
     this->transferCompleted = std::move(fn);
+    return *this;
+}
+
+System::ArgsImport& System::ArgsImport::setPartialShape(Reader::PartialShapeCallback fn)
+{
+    this->partialShape = std::move(fn);
+    return *this;
+}
+
+System::ArgsImport& System::ArgsImport::setGeometryProgress(Reader::GeometryProgressCallback fn)
+{
+    this->geometryProgress = std::move(fn);
     return *this;
 }
 

@@ -35,6 +35,7 @@ private slots:
     void GuiDocument_progressivePendingVisibility_test();
     void GuiDocument_progressiveCancelAndRestart_test();
     void GuiDocument_progressiveCameraFitOnce_test();
+    void GuiDocument_progressiveFinalBounds_test();
     void GuiDocument_progressiveRefreshCoalescing_test();
 };
 

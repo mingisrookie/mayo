@@ -238,12 +238,28 @@ void TestGraphics::GuiDocument_progressiveCameraFitOnce_test()
     QVERIFY(camera->Scale() > 100.);
     const double userScale = camera->Scale() * 0.6;
     camera->SetScale(userScale);
+    fixture.guiDoc->setProgressiveViewBounds(wholeModel, true);
     fixture.guiDoc->addMeshPreview(makeTrianglePreview(1, 500.));
     fixture.guiDoc->processPendingMappings(1000., 1);
     QCOMPARE(camera->Scale(), userScale);
     fixture.guiDoc->endProgressiveLoading();
     drainMappings(fixture.guiDoc, 1);
     QCOMPARE(camera->Scale(), userScale);
+}
+
+void TestGraphics::GuiDocument_progressiveFinalBounds_test()
+{
+    ProgressiveFixture fixture;
+    fixture.guiDoc->addMeshPreview(makeTrianglePreview(1));
+    fixture.guiDoc->processPendingMappings(1000., 1);
+    const auto camera = fixture.guiDoc->v3dView()->Camera();
+    const double partialScale = camera->Scale();
+    Bnd_Box completeBounds;
+    completeBounds.Add(gp_Pnt(0, 0, 0));
+    completeBounds.Add(gp_Pnt(1000, 1000, 1000));
+    fixture.guiDoc->setProgressiveViewBounds(completeBounds, true);
+    fixture.guiDoc->flushProgressiveUpdates(true);
+    QVERIFY(camera->Scale() > partialScale * 10.);
 }
 
 void TestGraphics::GuiDocument_progressiveRefreshCoalescing_test()

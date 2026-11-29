@@ -134,6 +134,11 @@ public:
         // Progress percentages are work weights and must not be used as timings.
         std::function<void(ImportStage, double)> stageFinished;
 
+        // Optional detached product callback during geometry conversion, before
+        // the complete XDE document or its labels can be safely published.
+        Reader::PartialShapeCallback partialShape;
+        Reader::GeometryProgressCallback geometryProgress;
+
         // Invoked after the complete geometry/attribute transfer and before meshing.
         std::function<void(const NCollection_Sequence<TDF_Label>&, const Reader&)> transferCompleted;
 
@@ -155,6 +160,8 @@ public:
         ArgsImport& setMessenger(Messenger* messenger);
         ArgsImport& setTaskProgress(TaskProgress* progress);
         ArgsImport& setStageFinished(std::function<void(ImportStage, double)> fn);
+        ArgsImport& setPartialShape(Reader::PartialShapeCallback fn);
+        ArgsImport& setGeometryProgress(Reader::GeometryProgressCallback fn);
         ArgsImport& setTransferCompleted(std::function<void(const NCollection_Sequence<TDF_Label>&, const Reader&)> fn);
         ArgsImport& setPublishEntities(std::function<void(const NCollection_Sequence<TDF_Label>&)> fn);
     };

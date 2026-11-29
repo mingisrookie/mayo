@@ -5,6 +5,8 @@
 
 #include "io_occ_step.h"
 #include "io_occ_caf.h"
+#include "step_partial_preview.h"
+#include "../base/document.h"
 #include "../base/messenger.h"
 #include "../base/meta_enum.h"
 #include "../base/occ_handle.h"
@@ -155,6 +157,19 @@ NCollection_Sequence<TDF_Label> OccStepReader::transfer(DocumentPtr doc, TaskPro
     MayoIO_CafGlobalScopedLock(cafLock);
     OccStaticVariablesRollback rollback;
     this->changeStaticVariables(&rollback);
+    if (this->partialShapeCallback()) {
+        const auto result = Private::stepPartialPreview(
+                    *m_reader, doc, progress,
+                    this->partialShapeCallback(), this->geometryProgressCallback());
+        if (result == Private::StepPartialPreviewResult::Aborted)
+            return {};
+
+        if (result == Private::StepPartialPreviewResult::Completed) {
+            TaskProgress finalProgress(progress, 20.);
+            return Private::cafTransfer(*m_reader, doc, &finalProgress);
+        }
+    }
+
     return Private::cafTransfer(*m_reader, doc, progress);
 }
 

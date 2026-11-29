@@ -21,6 +21,7 @@ private slots:
     void BRepMeshingUtils_compute_userDefined_test();
     void ProgressiveMesh_sharedInstances_test();
     void ProgressiveMesh_detachedSnapshots_test();
+    void ProgressiveMesh_detachedConversionProduct_test();
     void ProgressiveMesh_rootTolerance_test();
     void ProgressiveMesh_cancel_test();
     void ProgressiveMesh_faceStyles_test();

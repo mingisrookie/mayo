@@ -29,6 +29,13 @@ private slots:
     void OccStaticVariablesRollback_test();
     void OccStaticVariablesRollback_test_data();
 
+    void StepPartial_nestedAssembly_test();
+    void StepPartial_nestedAssembly_test_data();
+    void StepPartial_reusesConvertedProducts_test();
+    void StepPartial_cancelBeforeConversion_test();
+    void StepPartial_cancelBetweenProducts_test();
+    void StepPartial_externalReferencesFallback_test();
+
     void Regression_bugGitHub166_test();
     void Regression_bugGitHub166_test_data();
     void Regression_bugGitHub258_test();

@@ -406,6 +406,66 @@ Bnd_Box ProgressiveMesh::finiteBounds(const TopoDS_Shape& shape)
     return bounds;
 }
 
+MeshPreview ProgressiveMesh::computeDetached(
+        const TopoDS_Shape& shape,
+        gsl::span<const TopLoc_Location> instances,
+        TaskProgress* progress,
+        const IsCanceled& isCanceled)
+{
+    MeshPreview preview;
+    const std::function<bool()> canceled = [&] {
+        return TaskProgress::isAbortRequested(progress) || (isCanceled && isCanceled());
+    };
+    if (shape.IsNull() || instances.empty() || canceled())
+        return preview;
+
+    if (shape.ShapeType() == TopAbs_FACE && isUnboundedUnmeshedFace(TopoDS::Face(shape)))
+        return preview;
+
+    TopoDS_Shape meshShape = shape;
+    bool hasUnboundedFace = false;
+    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More() && !canceled(); it.Next())
+        hasUnboundedFace = hasUnboundedFace || isUnboundedUnmeshedFace(TopoDS::Face(it.Current()));
+    if (hasUnboundedFace) {
+        // A single STEP product may contain both solids and boundaryless
+        // surfaces. Tessellate only its finite faces; meshing the original
+        // compound could send an infinite parameter domain to BRepMesh.
+        TopoDS_Compound finiteFaces;
+        BRep_Builder builder;
+        builder.MakeCompound(finiteFaces);
+        for (TopExp_Explorer it(shape, TopAbs_FACE); it.More() && !canceled(); it.Next()) {
+            if (!isUnboundedUnmeshedFace(TopoDS::Face(it.Current())))
+                builder.Add(finiteFaces, it.Current());
+        }
+        meshShape = finiteFaces;
+    }
+    if (canceled())
+        return {};
+
+    BRepMeshingOptions previewOptions;
+    previewOptions.quality = BRepMeshingOptions::Quality::VeryCoarse;
+    BRepMeshingUtils::compute(meshShape, previewOptions, progress);
+    if (canceled())
+        return {};
+
+    for (const TopLoc_Location& location : instances) {
+        preview.instances.push_back({ location, {} });
+        preview.rootBounds.Add(finiteBounds(shape.Moved(location)));
+    }
+
+    TopoDS_Compound compound;
+    BRep_Builder().MakeCompound(compound);
+    const XCAFPrs_IndexedDataMapOfShapeStyle noStyles;
+    appendSnapshotFaces(shape, noStyles, {}, {}, true, compound, preview, canceled);
+    if (canceled())
+        return {};
+    if (preview.triangleCount != 0)
+        preview.shape = compound;
+    preview.estimatedBytes += sizeof(MeshPreview)
+            + preview.instances.size() * sizeof(MeshPreview::Instance);
+    return preview;
+}
+
 ProgressiveMesh::Result ProgressiveMesh::compute(
         const TDF_Label& labelEntity,
         const BRepMeshingOptions& options,

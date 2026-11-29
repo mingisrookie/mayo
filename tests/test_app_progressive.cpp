@@ -157,6 +157,58 @@ void TestApp::ProgressiveMesh_detachedSnapshots_test()
     QVERIFY(previewMesh->Node(1).Distance(originalNode) < 1e-12);
 }
 
+void TestApp::ProgressiveMesh_detachedConversionProduct_test()
+{
+    TopoDS_Shape source = BRepPrimAPI_MakeBox(10, 20, 30);
+    gp_Trsf intrinsic;
+    intrinsic.SetRotation(gp_Ax1(gp_Pnt(3, 4, 5), gp_Dir(0, 0, 1)), 0.63);
+    intrinsic.SetTranslationPart(gp_Vec(11, 17, 23));
+    source.Location(TopLoc_Location(intrinsic));
+    const TopoDS_Shape detached = BRepBuilderAPI_Copy(source, true, false).Shape();
+    gp_Trsf placement;
+    placement.SetRotation(gp_Ax1(gp_Pnt(), gp_Dir(1, 0, 0)), 0.41);
+    placement.SetTranslationPart(gp_Vec(80, 130, -40));
+    const std::vector<TopLoc_Location> instances{ TopLoc_Location(placement), translated(-200) };
+    const MeshPreview preview = ProgressiveMesh::computeDetached(detached, instances, nullptr);
+    QVERIFY(!preview.shape.IsNull());
+    QVERIFY(preview.shape.Location().IsIdentity());
+    QCOMPARE(preview.instances.size(), instances.size());
+    QCOMPARE(preview.triangleCount, std::size_t(12));
+    QCOMPARE(triangleCount(source), std::size_t(0));
+
+    // Check actual emitted mesh vertices, including noncommuting intrinsic and
+    // occurrence transforms. A box's extrema occur at its eight corner points.
+    for (std::size_t i = 0; i < instances.size(); ++i) {
+        Bnd_Box expected;
+        const gp_Trsf world = instances[i].Transformation() * intrinsic;
+        for (double x : { 0., 10. })
+            for (double y : { 0., 20. })
+                for (double z : { 0., 30. })
+                    expected.Add(gp_Pnt(x, y, z).Transformed(world));
+        Bnd_Box actual;
+        for (TopExp_Explorer it(preview.shape, TopAbs_FACE); it.More(); it.Next()) {
+            const TopoDS_Face face = TopoDS::Face(it.Current());
+            QVERIFY(BRep_Tool::Surface(face).IsNull());
+            TopLoc_Location location;
+            const auto mesh = BRep_Tool::Triangulation(face, location);
+            QVERIFY(mesh && mesh->HasNormals());
+            const gp_Trsf meshWorld = preview.instances[i].location.Transformation()
+                    * location.Transformation();
+            for (int node = 1; node <= mesh->NbNodes(); ++node)
+                actual.Add(mesh->Node(node).Transformed(meshWorld));
+        }
+        double a[6], e[6];
+        actual.Get(a[0], a[1], a[2], a[3], a[4], a[5]);
+        expected.Get(e[0], e[1], e[2], e[3], e[4], e[5]);
+        for (int coord = 0; coord < 6; ++coord)
+            QVERIFY(std::abs(a[coord] - e[coord]) < 1e-8);
+    }
+    BRepTools::Clean(detached);
+    QCOMPARE(triangleCount(preview.shape), std::size_t(12));
+    QVERIFY(ProgressiveMesh::computeDetached(detached, instances, nullptr,
+        [] { return true; }).shape.IsNull());
+}
+
 void TestApp::ProgressiveMesh_rootTolerance_test()
 {
     ProgressiveFixture fixture;
@@ -241,6 +293,13 @@ void TestApp::ProgressiveMesh_infiniteBounds_test()
     bounds.Get(xMin, yMin, zMin, xMax, yMax, zMax);
     QVERIFY(std::abs(xMin) < 1e-5 && std::abs(yMin) < 1e-5 && std::abs(zMin) < 1e-5);
     QVERIFY(std::abs(xMax - 10) < 1e-5 && std::abs(yMax - 20) < 1e-5 && std::abs(zMax - 30) < 1e-5);
+
+    const TopoDS_Shape detached = BRepBuilderAPI_Copy(compoundOf(box, infinite), true, false).Shape();
+    const std::vector<TopLoc_Location> occurrences{ translated(100, 200, 300) };
+    const MeshPreview early = ProgressiveMesh::computeDetached(detached, occurrences, nullptr);
+    QCOMPARE(early.triangleCount, std::size_t(12));
+    QCOMPARE(triangleCount(box), std::size_t(0));
+    QVERIFY(!early.rootBounds.IsVoid() && !early.rootBounds.IsOpen());
 
     ProgressiveFixture fixture;
     const auto root = fixture.addShape(compoundOf(box, infinite));

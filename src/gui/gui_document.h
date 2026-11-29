@@ -70,7 +70,9 @@ public:
     void beginProgressiveLoading();
     bool isProgressiveLoading() const;
     void addMeshPreview(std::shared_ptr<const MeshPreview> preview);
-    void setProgressiveViewBounds(const Bnd_Box& bounds);
+    // Once final bounds become available, refit only if the user has not changed
+    // the camera since the first partial-product fit.
+    void setProgressiveViewBounds(const Bnd_Box& bounds, bool refitIfUnchanged = false);
     bool processPendingMappings(double timeBudgetMs = 8., size_t objectLimit = 32);
     bool hasPendingMappings() const;
     // Call on every loading timer tick, including idle ticks, to publish accumulated graphics

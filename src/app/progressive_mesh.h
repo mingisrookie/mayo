@@ -8,6 +8,7 @@
 #include "brep_meshing.h"
 #include "../base/mesh_preview.h"
 
+#include <gsl/span>
 #include <functional>
 
 class TDF_Label;
@@ -26,6 +27,18 @@ struct ProgressiveMesh {
     // Ignores unbounded unmeshed faces and non-finite contributions, consistently
     // with the existing display protection for imported infinite STEP surfaces.
     static Bnd_Box finiteBounds(const TopoDS_Shape& shape);
+
+    // Tessellate an exclusively owned, detached geometry copy supplied during
+    // STEP transfer. The early mesh uses a fixed coarse display quality; final
+    // XDE meshing still uses the user's unchanged full-root quality settings.
+    // Intrinsic shape placement is baked into the mesh faces, and occurrence
+    // locations remain separate. No geometry from this copy reaches the UI.
+    static MeshPreview computeDetached(
+        const TopoDS_Shape& shape,
+        gsl::span<const TopLoc_Location> instances,
+        TaskProgress* progress,
+        const IsCanceled& isCanceled = {}
+    );
 
     // Requires exclusive ownership of the source XDE document for the duration
     // of the call. The UI may only consume published detached snapshots until

@@ -61,7 +61,7 @@ function Invoke-GuiLogged([string]$Executable, [string[]]$Arguments, [string]$Lo
     finally { $process.Dispose() }
 }
 
-function Read-VerifiedLoadingReport([string]$Path, [long]$ExpectedInstances, [bool]$ExpectedCacheHit) {
+function Read-VerifiedLoadingReport([string]$Path, [long]$ExpectedInstances, [bool]$ExpectedCacheHit, [long]$ExpectedProducts) {
     if (!(Test-Path $Path)) { throw "The GUI did not write its loading report: $Path" }
     $report = Get-Content $Path -Raw | ConvertFrom-Json
     if ($report.schema -ne 1 -or $report.status -ne 'complete' -or !$report.progressive `
@@ -88,6 +88,18 @@ function Read-VerifiedLoadingReport([string]$Path, [long]$ExpectedInstances, [bo
     }
     if (!$ExpectedCacheHit -and !$report.preview_cache_saved) {
         throw "The cold GUI run did not save a reusable preview: $Path"
+    }
+    if (!$ExpectedCacheHit) {
+        # A preview during final meshing does not fix first-open geometry waits.
+        # Check the actual first rendered frame against both conversion time and
+        # completed product count. The cold run starts with an empty cache.
+        if ($report.geometry_total_products -ne $ExpectedProducts -or $ExpectedProducts -le 1 `
+            -or $null -eq $report.geometry_completed_at_first_frame -or $report.geometry_completed_at_first_frame -le 0 `
+            -or $report.geometry_completed_at_first_frame -ge $report.geometry_total_products `
+            -or $null -eq $report.geometry_complete_ms -or $report.geometry_complete_ms -le $report.first_frame_ms `
+            -or !$report.first_frame_before_geometry_complete) {
+            throw "The cold GUI run did not render geometry while later products were still converting: $Path"
+        }
     }
     # Timing regression checks below compare the same public fixture on the same
     # runner; these measurements are not a speed guarantee for industrial models.
@@ -216,7 +228,7 @@ if ($Phase -eq 'Test') {
             $reportPath = Join-Path $guiEvidence "$mode.json"
             Invoke-GuiLogged (Join-Path $bin 'mayo.exe') @('--loading-report', $reportPath,
                 '--quit-after-load', $progressiveSample) (Join-Path $guiEvidence "$mode.log")
-            $verified = Read-VerifiedLoadingReport $reportPath $fixture.instances ($mode -eq 'warm')
+            $verified = Read-VerifiedLoadingReport $reportPath $fixture.instances ($mode -eq 'warm') $fixture.products
             if ($mode -eq 'cold') { $coldReport = $verified }
             else { $warmReport = $verified }
         }
@@ -248,6 +260,12 @@ if ($Phase -eq 'Test') {
             $report = $entry.Report
             $timings += [pscustomobject]@{
                 mode = $entry.Name; first_frame_ms = $report.first_frame_ms
+                geometry_complete_ms = $report.geometry_complete_ms
+                geometry_total_products = $report.geometry_total_products
+                geometry_completed_at_first_frame = $report.geometry_completed_at_first_frame
+                first_frame_before_geometry_complete = $report.first_frame_before_geometry_complete
+                conversion_preview_ms = $report.conversion_preview_ms
+                first_frame_handoff_ms = $report.first_frame_handoff_ms
                 ready_ms = $report.ready_ms; total_ms = $report.total_ms
                 worker_complete_ms = $report.worker_complete_ms
                 max_ui_batch_ms = $report.max_ui_batch_ms
@@ -258,6 +276,9 @@ if ($Phase -eq 'Test') {
                 $entry.Name, $report.first_frame_ms, $report.ready_ms, $report.worker_complete_ms,
                 $report.max_ui_batch_ms, $report.preview_queue_wait_ms, ([double]$report.process_peak_memory_bytes / 1MB))
         }
+        Write-Host ('Cold first-open geometry gate: actual first frame {0:N2} ms; geometry complete {1:N2} ms; converted products at first frame {2}/{3}.' -f `
+            $coldReport.first_frame_ms, $coldReport.geometry_complete_ms,
+            $coldReport.geometry_completed_at_first_frame, $coldReport.geometry_total_products)
         Write-Host ('Scheduler regression limit for each progressive run: {0:N2} ms = max(4 * legacy ready, legacy ready + 1500 ms).' -f $readyLimit)
         @{
             commit = $commit; tag = $ReleaseTag; results = $timings
@@ -272,6 +293,7 @@ if ($Phase -eq 'Test') {
         @{
             commit = $commit; tag = $ReleaseTag; fixture = $fixture
             cold = $coldReport; warm = $warmReport; legacy = $legacyReport
+            cold_geometry_progress_passed = $true
             scheduler_guard_passed = $true; scheduler_ready_limit_ms = $readyLimit
             graphics_test_driver = 'Mesa 26.1.7 (CI only, excluded from portable package)'
         } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $evidence 'gui-progressive-passed.json') -Encoding utf8
@@ -316,11 +338,11 @@ $guiProofPath = Join-Path $evidence 'gui-progressive-passed.json'
 if (!(Test-Path $guiProofPath)) { throw 'The actual GUI cold/warm loading checks did not pass.' }
 $guiProof = Get-Content $guiProofPath -Raw | ConvertFrom-Json
 if ($guiProof.commit -ne $commit -or $guiProof.tag -ne $ReleaseTag -or $guiProof.fixture.instances -ne 512 `
-    -or !$guiProof.scheduler_guard_passed) {
+    -or !$guiProof.cold_geometry_progress_passed -or !$guiProof.scheduler_guard_passed) {
     throw 'GUI evidence does not match this source revision and release tag.'
 }
-Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/cold.json') 512 $false | Out-Null
-Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/warm.json') 512 $true | Out-Null
+Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/cold.json') 512 $false 64 | Out-Null
+Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/warm.json') 512 $true 64 | Out-Null
 
 $packageName = "mayo-$ReleaseTag-windows-x64-portable"
 $stage = Join-Path $output $packageName
@@ -410,9 +432,10 @@ Mayo $ReleaseTag — Windows x64 渐进加载版
 源码提交：$commit
 
 1. 完整解压 ZIP 到可写目录，运行 Start-Mayo.cmd。不要只从压缩包打开 exe。
-2. 用一份零件较多、能正常打开的装配 STEP 对照原版本。首次读取文件、建立几何
-   仍需等待；进入网格化和显示阶段后，已完成的零件应陆续出现。
-   本版直接逐件显示正常精度网格，没有“全机粗网格再整体变细”的阶段。
+2. 用一份零件较多、能正常打开的装配 STEP 对照原版本。首次打开时，文件解析
+   完成后，已经转换好的零件应在后续零件仍转换时陆续出现，无需等整份装配完成转换。
+   文件解析与首个可显示零件仍需等待；单个复杂零件及无法安全拆分的结构仍有等待阶段。
+   初显使用临时轻量网格；完整几何和文档就绪后，切换为用户设置的正常精度和完整属性。
 3. 加载过程中转动、缩放模型；观察画面是否响应，相机是否被后续零件反复拉回。
    检查取消、关闭当前文档以及再次打开模型；取消加载应关闭未完成的文档。
 4. 加载完成后，比较零件数量、装配层级、实例位置、颜色、显隐、面/边拾取与测量。
@@ -434,7 +457,10 @@ mayo.exe --loading-report first-open.json --quit-after-load samples\progressive\
 
 verification 目录记录本次全部 $($regression.ctest_passed) 个 CTest 的结果、三种无限面
 复现的五种显示状态截图、包围盒和显示前后 BREP 字节一致性。
-progressive-gui 记录实际 mayo.exe 对合成装配的首次/再次加载：均完成 512 个实例，
+progressive-gui 记录实际 mayo.exe 对合成装配的首次/再次加载：均完成 512 个实例。
+首次打开未命中缓存，实际首帧发生在几何转换完成之前，且首帧时完成转换的零件数
+少于总数；报告字段为 first_frame_before_geometry_complete、geometry_complete_ms、
+geometry_total_products 和 geometry_completed_at_first_frame。仅在网格化结束前显示不算通过。
 均在后台任务完成前捕获实际预览首帧，首次保存预览缓存、再次命中缓存。
 legacy.json 记录关闭渐进加载后的完整加载对照；该模式不填充渐进显示的实例计数。
 timing-summary.json 记录同次运行的耗时对照。自动检查使用宽松的调度回退上限：
@@ -455,6 +481,7 @@ package-smoke-passed.json 记录在独立打包目录中执行的 CLI 系统信�
     workflow_run = "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
     assimp = $false; mesa_bundled = $false; ctest_count = $regression.ctest_passed
     feature = 'progressive-loading'; mesh_quality = 'configured final quality'
+    conversion_preview_quality = 'temporary VeryCoarse detached mesh'
 } | ConvertTo-Json | Set-Content (Join-Path $stage 'BUILD-INFO.json') -Encoding utf8
 
 # Validate the actual package with no Qt/OCCT development directories on PATH,

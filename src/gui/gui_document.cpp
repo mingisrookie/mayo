@@ -166,6 +166,7 @@ struct GuiDocument::ProgressiveLoadingData {
     bool active = true;
     bool finishing = false;
     bool cameraFitted = false;
+    OccHandle<Graphic3d_Camera> fittedCamera;
     bool updatesPending = false;
     bool updateRequested = false;
     std::chrono::steady_clock::time_point lastUpdate;
@@ -302,10 +303,27 @@ void GuiDocument::addMeshPreview(std::shared_ptr<const MeshPreview> preview)
     m_progressive->previews.push_back({ std::move(preview), {}, 0 });
 }
 
-void GuiDocument::setProgressiveViewBounds(const Bnd_Box& bounds)
+void GuiDocument::setProgressiveViewBounds(const Bnd_Box& bounds, bool refitIfUnchanged)
 {
-    if (this->isProgressiveLoading() && !m_progressive->cameraFitted && Internal::isFiniteBox(bounds))
-        m_progressive->viewBounds = bounds;
+    if (!this->isProgressiveLoading() || !Internal::isFiniteBox(bounds))
+        return;
+
+    auto& loading = *m_progressive;
+    if (loading.cameraFitted && refitIfUnchanged && loading.fittedCamera) {
+        const auto camera = m_v3dView->Camera();
+        const auto& fitted = loading.fittedCamera;
+        const bool unchanged = camera->ProjectionType() == fitted->ProjectionType()
+                && camera->Eye().IsEqual(fitted->Eye(), Precision::Confusion())
+                && camera->Center().IsEqual(fitted->Center(), Precision::Confusion())
+                && camera->Up().IsEqual(fitted->Up(), Precision::Angular())
+                && std::abs(camera->Scale() - fitted->Scale()) <= Precision::Confusion();
+        if (unchanged) {
+            loading.cameraFitted = false;
+            loading.updatesPending = true;
+        }
+    }
+    if (!loading.cameraFitted)
+        loading.viewBounds = bounds;
 }
 
 bool GuiDocument::hasPendingMappings() const
@@ -403,6 +421,8 @@ void GuiDocument::updateProgressiveView()
         if (Internal::isFiniteBox(bounds)) {
             GraphicsUtils::V3dView_fitAll(m_v3dView, bounds);
             loading.cameraFitted = true;
+            loading.fittedCamera = new Graphic3d_Camera;
+            loading.fittedCamera->Copy(m_v3dView->Camera());
         }
     }
 }
