@@ -57,6 +57,29 @@ struct ProgressiveMesh {
         const Publish& publish,
         const IsCanceled& isCanceled = {}
     );
+
+    // Mesh the final source model in one OCCT operation. The original root
+    // determines the user's quality parameters. Unbounded unmeshed faces are
+    // excluded from the operation without removing them from the document;
+    // independent wire/edge geometry keeps its ordinary meshing behavior.
+    static Result computeFinal(
+        const TDF_Label& labelEntity,
+        const BRepMeshingOptions& options,
+        TaskProgress* progress,
+        const IsCanceled& isCanceled = {}
+    );
+
+    // Build detached, styled snapshots of geometry already meshed at its final
+    // quality. This never invokes a mesher or changes source triangulations.
+    // Use after one whole-root mesh when conversion previews have already been
+    // shown, avoiding a separate mesher invocation for every product merely to
+    // populate the preview cache. Source ownership requirements match compute().
+    static Result snapshotMeshed(
+        const TDF_Label& labelEntity,
+        TaskProgress* progress,
+        const Publish& publish,
+        const IsCanceled& isCanceled = {}
+    );
 };
 
 } // namespace Mayo

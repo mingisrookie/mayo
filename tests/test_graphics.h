@@ -37,6 +37,7 @@ private slots:
     void GuiDocument_progressiveCameraFitOnce_test();
     void GuiDocument_progressiveFinalBounds_test();
     void GuiDocument_progressiveRefreshCoalescing_test();
+    void GuiDocument_progressiveFinalRefreshCoalescing_test();
 };
 
 } // namespace Mayo

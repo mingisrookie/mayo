@@ -326,4 +326,58 @@ void TestGraphics::GuiDocument_progressiveRefreshCoalescing_test()
     QCOMPARE(boundsNotifications, redrawRequests);
 }
 
+void TestGraphics::GuiDocument_progressiveFinalRefreshCoalescing_test()
+{
+    ProgressiveFixture fixture;
+    int redrawRequests = 0;
+    ScopedSignalConnections<1> connections;
+    connections.add(fixture.guiDoc->graphicsScene()->signalRedrawRequested.connectSlot(
+        [&] { ++redrawRequests; }));
+    fixture.guiDoc->addMeshPreview(makeTrianglePreview(3));
+    fixture.guiDoc->processPendingMappings(1000., 3);
+    fixture.guiDoc->flushProgressiveUpdates(true);
+    QCOMPARE(fixture.guiDoc->previewDisplayedCount(), size_t(3));
+    const int previewRedraws = redrawRequests;
+    QVERIFY(previewRedraws > 0);
+    QCOMPARE(fixture.guiDoc->progressiveRedrawCount(), size_t(previewRedraws));
+
+    const AssemblyData assembly = makeAssembly(fixture.doc, 3);
+    fixture.doc->addEntityTreeNode(assembly.root);
+    fixture.guiDoc->endProgressiveLoading();
+    fixture.guiDoc->processPendingMappings(1000., 1);
+    QCOMPARE(fixture.guiDoc->finalMappedCount(), size_t(1));
+    QCOMPARE(fixture.displayedObjects().size(), size_t(4));
+    fixture.guiDoc->flushProgressiveUpdates(true);
+    QCOMPARE(redrawRequests, previewRedraws);
+    QCOMPARE(fixture.guiDoc->progressiveFinalRedrawCount(), size_t(0));
+
+    // Camera interaction uses the scene directly and must not be blocked by the scheduler.
+    const auto camera = fixture.guiDoc->v3dView()->Camera();
+    const double userScale = camera->Scale() * 0.6;
+    camera->SetScale(userScale);
+    fixture.guiDoc->graphicsScene()->redraw();
+    QCOMPARE(redrawRequests, previewRedraws + 1);
+    QCOMPARE(fixture.guiDoc->progressiveRedrawCount(), size_t(previewRedraws));
+
+    // Use an object budget to cross the exact mapping, preview removal and selection phases.
+    for (int i = 0; i < 100 && fixture.guiDoc->hasPendingMappings(); ++i) {
+        fixture.guiDoc->processPendingMappings(1000., 1);
+        fixture.guiDoc->flushProgressiveUpdates(true);
+        if (fixture.guiDoc->hasPendingMappings())
+            QCOMPARE(redrawRequests, previewRedraws + 1);
+    }
+    QVERIFY(!fixture.guiDoc->isProgressiveLoading());
+    QCOMPARE(fixture.guiDoc->finalMappedCount(), size_t(3));
+    QCOMPARE(fixture.displayedObjects().size(), size_t(3));
+    QCOMPARE(redrawRequests, previewRedraws + 2);
+    QCOMPARE(fixture.guiDoc->progressiveRedrawCount(), size_t(previewRedraws + 1));
+    QCOMPARE(fixture.guiDoc->progressiveFinalRedrawCount(), size_t(1));
+    QCOMPARE(camera->Scale(), userScale);
+    for (const auto& object : fixture.displayedObjects()) {
+        int activeModes = 0;
+        fixture.guiDoc->graphicsScene()->foreachActiveSelectionMode(object, [&](int) { ++activeModes; });
+        QVERIFY(activeModes > 0);
+    }
+}
+
 } // namespace Mayo

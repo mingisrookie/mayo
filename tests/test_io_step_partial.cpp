@@ -9,10 +9,12 @@
 
 #if OCC_VERSION_HEX >= 0x070800
 
+#include "step_fixture_empty_product.h"
 #include "../src/base/application.h"
 #include "../src/base/brep_utils.h"
 #include "../src/base/caf_utils.h"
 #include "../src/base/document.h"
+#include "../src/base/io_system.h"
 #include "../src/base/occ_static_variables_rollback.h"
 #include "../src/base/string_conv.h"
 #include "../src/base/task_manager.h"
@@ -62,6 +64,7 @@ namespace {
 
 using PartialShape = IO::Reader::PartialShape;
 using PartialResult = IO::Private::StepPartialPreviewResult;
+using PartialDiagnostic = IO::Private::StepPartialPreviewDiagnostic;
 
 struct TestDocument {
     ApplicationPtr app = makeOccHandle<Application>();
@@ -388,6 +391,23 @@ std::vector<SolidSignature> previewSolids(const std::vector<PartialShape>& previ
     return result;
 }
 
+std::vector<int> leafProducts(const Handle(StepData_StepModel)& model)
+{
+    std::set<int> parents;
+    std::set<int> children;
+    for (int i = 1; i <= model->NbEntities(); ++i) {
+        const auto usage = Handle(StepRepr_NextAssemblyUsageOccurrence)::DownCast(model->Value(i));
+        if (usage) {
+            parents.insert(model->Number(usage->RelatingProductDefinition()));
+            children.insert(model->Number(usage->RelatedProductDefinition()));
+        }
+    }
+    std::vector<int> leaves;
+    std::set_difference(children.begin(), children.end(), parents.begin(), parents.end(),
+            std::back_inserter(leaves));
+    return leaves;
+}
+
 } // namespace
 
 void TestIO::StepPartial_nestedAssembly_test_data()
@@ -491,18 +511,7 @@ void TestIO::StepPartial_reusesConvertedProducts_test()
     STEPCAFControl_Reader reader;
     QVERIFY(reader.ReadFile(filepath.string().c_str()) == IFSelect_RetDone);
     const auto model = reader.Reader().StepModel();
-    std::set<int> parents;
-    std::set<int> children;
-    for (int i = 1; i <= model->NbEntities(); ++i) {
-        const auto usage = Handle(StepRepr_NextAssemblyUsageOccurrence)::DownCast(model->Value(i));
-        if (usage) {
-            parents.insert(model->Number(usage->RelatingProductDefinition()));
-            children.insert(model->Number(usage->RelatedProductDefinition()));
-        }
-    }
-    std::vector<int> leaves;
-    std::set_difference(children.begin(), children.end(), parents.begin(), parents.end(),
-            std::back_inserter(leaves));
+    const auto leaves = leafProducts(model);
     QCOMPARE(leaves.size(), std::size_t(2));
     struct ConvertedProduct {
         Handle(Standard_Transient) entity;
@@ -631,6 +640,178 @@ void TestIO::StepPartial_externalReferencesFallback_test()
     QCOMPARE(documentAttributes(actual.doc), documentAttributes(integrated.doc));
 }
 
+void TestIO::StepPartial_emptyIndependentRoot_test_data()
+{
+    QTest::addColumn<bool>("emptyRootFirst");
+    QTest::newRow("empty root follows geometric assembly") << false;
+    QTest::newRow("empty root precedes geometric assembly") << true;
+}
+
+void TestIO::StepPartial_emptyIndependentRoot_test()
+{
+    QFETCH(bool, emptyRootFirst);
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const FilePath original = directory.filePath("original.step").toStdString();
+    const FilePath filepath = directory.filePath("assembly-with-empty-root.step").toStdString();
+    QVERIFY(writeAssembly(original, true));
+    const auto extra = Tests::appendExtraProductFixture(original, filepath,
+            Tests::ExtraProductRelation::IndependentEmpty, emptyRootFirst);
+    TestDocument reference;
+    QVERIFY(readStandard(filepath, reference.doc));
+    QCOMPARE(documentSolids(reference.doc).size(), std::size_t(5));
+    QCOMPARE(reference.doc->xcaf().topLevelFreeShapes().Length(), 1);
+
+    TestDocument actual;
+    STEPCAFControl_Reader reader;
+    QVERIFY(reader.ReadFile(filepath.string().c_str()) == IFSelect_RetDone);
+    QCOMPARE(reader.NbRootsForTransfer(), 2);
+    const auto model = reader.Reader().StepModel();
+    const auto leaves = leafProducts(model);
+    QCOMPARE(leaves.size(), std::size_t(2));
+    std::vector<PartialShape> previews;
+    std::vector<PartialDiagnostic> diagnostics;
+    std::vector<std::pair<std::size_t, std::size_t>> geometry;
+    bool actualBindingCountMatchesProgress = true;
+    bool documentEmptyDuringPreview = true;
+    const auto result = IO::Private::stepPartialPreview(reader, actual.doc, nullptr,
+            [&](PartialShape&& preview) {
+                const auto process = reader.Reader().WS()->TransferReader()->TransientProcess();
+                std::size_t boundGeometry = 0;
+                for (int id : leaves) {
+                    if (!TransferBRep::ShapeResult(process, model->Value(id)).IsNull())
+                        ++boundGeometry;
+                }
+                actualBindingCountMatchesProgress = actualBindingCountMatchesProgress
+                        && boundGeometry == preview.completedProducts;
+                documentEmptyDuringPreview = documentEmptyDuringPreview
+                        && actual.doc->xcaf().topLevelFreeShapes().IsEmpty();
+                previews.push_back(std::move(preview));
+                return true;
+            }, [&](std::size_t completed, std::size_t total) {
+                geometry.emplace_back(completed, total);
+            }, [&](const PartialDiagnostic& diagnostic) {
+                diagnostics.push_back(diagnostic);
+            });
+    QVERIFY(result == PartialResult::Completed);
+    QCOMPARE(previews.size(), std::size_t(2));
+    QVERIFY(actualBindingCountMatchesProgress);
+    QVERIFY(documentEmptyDuringPreview);
+    QCOMPARE(previews.front().completedProducts, std::size_t(1));
+    QCOMPARE(previews.front().totalProducts, std::size_t(2));
+    const std::vector<std::pair<std::size_t, std::size_t>> expectedGeometry{{0, 2}, {1, 2}, {2, 2}};
+    QVERIFY(geometry == expectedGeometry);
+    QCOMPARE(diagnostics.size(), std::size_t(1));
+    const auto& skipped = diagnostics.front();
+    QVERIFY(skipped.kind == PartialDiagnostic::Kind::SkippedEmptyRoot);
+    QCOMPARE(skipped.code, std::string("empty-independent-root"));
+    QVERIFY(!skipped.reason.empty());
+    QCOMPARE(skipped.entityId, extra.productDefinition);
+    QVERIFY(skipped.modelIndex > 0);
+    QVERIFY(skipped.entityId != skipped.modelIndex);
+    QCOMPARE(model->IdentLabel(model->Value(skipped.modelIndex)), skipped.entityId);
+    QVERIFY(TransferBRep::ShapeResult(reader.Reader().WS()->TransferReader()->TransientProcess(),
+            model->Value(skipped.modelIndex)).IsNull());
+    QVERIFY(sameSolids(previewSolids(previews), documentSolids(reference.doc)));
+
+    QVERIFY(reader.Transfer(actual.doc));
+    QVERIFY2(sameSolids(documentSolids(actual.doc), documentSolids(reference.doc)),
+            "Ignoring a proven metadata-only root must not alter the final geometry or placements");
+    QCOMPARE(documentAttributes(actual.doc), documentAttributes(reference.doc));
+}
+
+void TestIO::StepPartial_ambiguousEmptyProductFallback_test_data()
+{
+    using Relation = Tests::ExtraProductRelation;
+    QTest::addColumn<int>("relation");
+    QTest::newRow("empty product has assembly children") << int(Relation::ParentOfAssembly);
+    QTest::newRow("empty product belongs to an assembly") << int(Relation::ChildOfAssembly);
+    QTest::newRow("standalone product owns actual geometry") << int(Relation::DirectGeometry);
+    QTest::newRow("PDS has a shape aspect") << int(Relation::ShapeAspect);
+    QTest::newRow("product has an indirect representation") << int(Relation::IndirectRepresentation);
+    QTest::newRow("product has a non-assembly relationship") << int(Relation::OtherProductRelationship);
+}
+
+void TestIO::StepPartial_ambiguousEmptyProductFallback_test()
+{
+    QFETCH(int, relation);
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const FilePath filepath = directory.filePath("ambiguous-extra-product.step").toStdString();
+    QVERIFY(writeAssembly(filepath));
+    Tests::appendExtraProductFixture(filepath, filepath, Tests::ExtraProductRelation(relation));
+    TestDocument actual;
+    STEPCAFControl_Reader reader;
+    QVERIFY(reader.ReadFile(filepath.string().c_str()) == IFSelect_RetDone);
+    int published = 0;
+    std::vector<PartialDiagnostic> diagnostics;
+    const auto result = IO::Private::stepPartialPreview(reader, actual.doc, nullptr,
+            [&](PartialShape&&) { ++published; return true; }, {},
+            [&](const PartialDiagnostic& diagnostic) { diagnostics.push_back(diagnostic); });
+    QVERIFY(result == PartialResult::Unsupported);
+    QCOMPARE(published, 0);
+    QVERIFY(actual.doc->xcaf().topLevelFreeShapes().IsEmpty());
+    const auto process = reader.Reader().WS()->TransferReader()->TransientProcess();
+    QVERIFY(process.IsNull() || process->NbMapped() == 0);
+    QVERIFY(!diagnostics.empty());
+    for (const auto& diagnostic : diagnostics) {
+        QVERIFY(diagnostic.kind == PartialDiagnostic::Kind::Fallback);
+        QVERIFY(!diagnostic.code.empty());
+        QVERIFY(!diagnostic.reason.empty());
+        QVERIFY(diagnostic.entityId > 0);
+        QVERIFY(diagnostic.modelIndex > 0);
+        const auto model = reader.Reader().StepModel();
+        QCOMPARE(model->IdentLabel(model->Value(diagnostic.modelIndex)), diagnostic.entityId);
+    }
+}
+
+void TestIO::StepPartial_diagnosticBeforeTransferCompletion_test_data()
+{
+    QTest::addColumn<bool>("fallback");
+    QTest::newRow("empty-root skip immediately reported") << false;
+    QTest::newRow("unsupported representation immediately reported") << true;
+}
+
+void TestIO::StepPartial_diagnosticBeforeTransferCompletion_test()
+{
+    QFETCH(bool, fallback);
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const FilePath filepath = directory.filePath("immediate-diagnostic.step").toStdString();
+    QVERIFY(writeAssembly(filepath));
+    const auto extra = Tests::appendExtraProductFixture(filepath, filepath, fallback
+            ? Tests::ExtraProductRelation::ShapeAspect : Tests::ExtraProductRelation::IndependentEmpty);
+    TestDocument actual;
+    bool transferComplete = false;
+    bool entitiesPublished = false;
+    bool everyDiagnosticWasImmediate = true;
+    bool entityIdentified = false;
+    std::size_t diagnosticCount = 0;
+    std::size_t previewCount = 0;
+    const bool imported = m_ioSystem->importInDocument(IO::System::ArgsImport()
+            .setTargetDocument(actual.doc)
+            .setFilepath(filepath)
+            .setPartialShape([&](PartialShape&&) { ++previewCount; return true; })
+            .setTransferDiagnostic([&](MessageType, std::string_view message) {
+                ++diagnosticCount;
+                everyDiagnosticWasImmediate = everyDiagnosticWasImmediate && !transferComplete
+                        && !entitiesPublished && actual.doc->xcaf().topLevelFreeShapes().IsEmpty();
+                const std::string identifier = '#' + std::to_string(
+                        fallback ? extra.association : extra.productDefinition);
+                entityIdentified = entityIdentified || message.find(identifier) != std::string_view::npos;
+            })
+            .setTransferCompleted([&](const auto&, const auto&) { transferComplete = true; })
+            .setPublishEntities([&](const auto&) { entitiesPublished = true; }));
+    QVERIFY(imported);
+    QVERIFY(transferComplete);
+    QVERIFY(entitiesPublished);
+    QVERIFY(diagnosticCount > 0);
+    QVERIFY(everyDiagnosticWasImmediate);
+    QVERIFY(entityIdentified);
+    QCOMPARE(previewCount, fallback ? std::size_t(0) : std::size_t(2));
+    QCOMPARE(documentSolids(actual.doc).size(), std::size_t(5));
+}
+
 } // namespace Mayo
 
 #else
@@ -660,6 +841,25 @@ void TestIO::StepPartial_cancelBetweenProducts_test()
 }
 
 void TestIO::StepPartial_externalReferencesFallback_test()
+{
+    QSKIP("Partial STEP conversion requires OCCT 7.8+");
+}
+
+void TestIO::StepPartial_emptyIndependentRoot_test_data() {}
+void TestIO::StepPartial_ambiguousEmptyProductFallback_test_data() {}
+void TestIO::StepPartial_diagnosticBeforeTransferCompletion_test_data() {}
+
+void TestIO::StepPartial_emptyIndependentRoot_test()
+{
+    QSKIP("Partial STEP conversion requires OCCT 7.8+");
+}
+
+void TestIO::StepPartial_ambiguousEmptyProductFallback_test()
+{
+    QSKIP("Partial STEP conversion requires OCCT 7.8+");
+}
+
+void TestIO::StepPartial_diagnosticBeforeTransferCompletion_test()
 {
     QSKIP("Partial STEP conversion requires OCCT 7.8+");
 }

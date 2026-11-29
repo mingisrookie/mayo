@@ -170,6 +170,7 @@ void readFile(ImportTaskData& taskData, const System& ioSystem, const System::Ar
     taskData.reader->setMessenger(&taskData.messenger);
     taskData.reader->setPartialShapeCallback(args.partialShape);
     taskData.reader->setGeometryProgressCallback(args.geometryProgress);
+    taskData.reader->setTransferDiagnosticCallback(args.transferDiagnostic);
     if (args.parametersProvider) {
         taskData.reader->applyProperties(
             args.parametersProvider->findReaderParameters(taskData.fileFormat)
@@ -726,6 +727,12 @@ System::ArgsImport& System::ArgsImport::setPartialShape(Reader::PartialShapeCall
 System::ArgsImport& System::ArgsImport::setGeometryProgress(Reader::GeometryProgressCallback fn)
 {
     this->geometryProgress = std::move(fn);
+    return *this;
+}
+
+System::ArgsImport& System::ArgsImport::setTransferDiagnostic(Reader::TransferDiagnosticCallback fn)
+{
+    this->transferDiagnostic = std::move(fn);
     return *this;
 }
 

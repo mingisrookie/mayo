@@ -180,6 +180,8 @@ struct GuiDocument::ProgressiveLoadingData {
     size_t nextSelectionObject = 0;
     size_t displayedPreviews = 0;
     size_t mappedFinalObjects = 0;
+    size_t redrawCount = 0;
+    size_t finalRedrawCount = 0;
 };
 
 GuiDocument::GuiDocument(const DocumentPtr& doc, GuiApplication* guiApp)
@@ -392,12 +394,29 @@ size_t GuiDocument::finalMappedCount() const
     return m_progressive ? m_progressive->mappedFinalObjects : 0;
 }
 
+size_t GuiDocument::progressiveRedrawCount() const
+{
+    return m_progressive ? m_progressive->redrawCount : 0;
+}
+
+size_t GuiDocument::progressiveFinalRedrawCount() const
+{
+    return m_progressive ? m_progressive->finalRedrawCount : 0;
+}
+
 void GuiDocument::flushProgressiveUpdates(bool force)
 {
     if (!m_progressive || !m_progressive->updatesPending)
         return;
 
     auto& loading = *m_progressive;
+    // The existing preview remains visible while exact presentations and their selection
+    // structures are assembled. Repainting both sets between every small mapping batch adds
+    // full-scene render work to the critical path, especially on large assemblies/software GL.
+    // Only the scheduler is coalesced here: navigation can still redraw the scene directly.
+    if (loading.finishing && this->hasPendingMappings())
+        return;
+
     const auto now = std::chrono::steady_clock::now();
     if (!force && loading.updateRequested && now - loading.lastUpdate < std::chrono::milliseconds(50))
         return;
@@ -409,6 +428,9 @@ void GuiDocument::flushProgressiveUpdates(bool force)
     loading.lastUpdate = now;
     this->updateProgressiveView();
     this->signalGraphicsBoundingBoxChanged.send(m_gfxBoundingBox);
+    ++loading.redrawCount;
+    if (loading.finishing)
+        ++loading.finalRedrawCount;
     m_gfxScene.redraw();
 }
 

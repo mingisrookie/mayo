@@ -77,6 +77,8 @@ public:
     bool hasPendingMappings() const;
     // Call on every loading timer tick, including idle ticks, to publish accumulated graphics
     // changes at most every 50 ms. The first visible geometry and completion refresh immediately.
+    // Final mapping/cleanup batches share one completion refresh, rather than repainting the
+    // overlapping temporary and exact presentations. Direct navigation redraws stay enabled.
     void flushProgressiveUpdates(bool force = false);
     // Call after the source document's entity nodes have been published. Cleanup and selection
     // activation remain budgeted work for processPendingMappings().
@@ -84,6 +86,9 @@ public:
     void cancelProgressiveLoading();
     size_t previewDisplayedCount() const;
     size_t finalMappedCount() const;
+    // Counts only refreshes requested by this loading scheduler, not user navigation redraws.
+    size_t progressiveRedrawCount() const;
+    size_t progressiveFinalRedrawCount() const;
 
     // Gets/sets the ratio between physical pixels and device-independent pixels for the target window.
     // This value is dependent on the screen the window is on, and may have to be updated when the

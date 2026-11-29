@@ -9,6 +9,7 @@
 #include "filepath.h"
 #include "io_format.h"
 #include "messenger_client.h"
+#include "messenger.h"
 
 #include <TopLoc_Location.hxx>
 #include <TopoDS_Shape.hxx>
@@ -50,6 +51,9 @@ public:
     // Reports accepted product count before conversion, then completed products
     // immediately after geometry conversion, before making any preview copy.
     using GeometryProgressCallback = std::function<void(std::size_t completed, std::size_t total)>;
+    // Synchronous transfer diagnostics bypass the normal collected import
+    // messages, so a fallback is observable before a long conversion starts.
+    using TransferDiagnosticCallback = std::function<void(MessageType, std::string_view)>;
 
     virtual ~Reader() = default;
 
@@ -70,14 +74,22 @@ public:
 
     void setPartialShapeCallback(PartialShapeCallback fn) { m_partialShapeCallback = std::move(fn); }
     void setGeometryProgressCallback(GeometryProgressCallback fn) { m_geometryProgressCallback = std::move(fn); }
+    void setTransferDiagnosticCallback(TransferDiagnosticCallback fn) { m_transferDiagnosticCallback = std::move(fn); }
 
 protected:
     const PartialShapeCallback& partialShapeCallback() const { return m_partialShapeCallback; }
     const GeometryProgressCallback& geometryProgressCallback() const { return m_geometryProgressCallback; }
+    void emitTransferDiagnostic(MessageType type, std::string_view text) const {
+        if (m_transferDiagnosticCallback)
+            m_transferDiagnosticCallback(type, text);
+        else
+            this->messenger()->emitMessage(type, text);
+    }
 
 private:
     PartialShapeCallback m_partialShapeCallback;
     GeometryProgressCallback m_geometryProgressCallback;
+    TransferDiagnosticCallback m_transferDiagnosticCallback;
 };
 
 // Abstract base class for all reader factories

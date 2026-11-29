@@ -35,6 +35,12 @@ private slots:
     void StepPartial_cancelBeforeConversion_test();
     void StepPartial_cancelBetweenProducts_test();
     void StepPartial_externalReferencesFallback_test();
+    void StepPartial_emptyIndependentRoot_test();
+    void StepPartial_emptyIndependentRoot_test_data();
+    void StepPartial_ambiguousEmptyProductFallback_test();
+    void StepPartial_ambiguousEmptyProductFallback_test_data();
+    void StepPartial_diagnosticBeforeTransferCompletion_test();
+    void StepPartial_diagnosticBeforeTransferCompletion_test_data();
 
     void Regression_bugGitHub166_test();
     void Regression_bugGitHub166_test_data();

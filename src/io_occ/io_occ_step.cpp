@@ -160,7 +160,19 @@ NCollection_Sequence<TDF_Label> OccStepReader::transfer(DocumentPtr doc, TaskPro
     if (this->partialShapeCallback()) {
         const auto result = Private::stepPartialPreview(
                     *m_reader, doc, progress,
-                    this->partialShapeCallback(), this->geometryProgressCallback());
+                    this->partialShapeCallback(), this->geometryProgressCallback(),
+                    [this](const Private::StepPartialPreviewDiagnostic& diagnostic) {
+                        const bool fallback = diagnostic.kind == Private::StepPartialPreviewDiagnostic::Kind::Fallback;
+                        const char* event = fallback ? "fallback" : "skipped empty root";
+                        const std::string entity = diagnostic.entityId > 0
+                                ? fmt::format("STEP #{}", diagnostic.entityId)
+                                : (diagnostic.modelIndex > 0
+                                    ? fmt::format("model index {} (no STEP file identifier)", diagnostic.modelIndex)
+                                    : "global condition");
+                        this->emitTransferDiagnostic(fallback ? MessageType::Warning : MessageType::Info,
+                            fmt::format("[STEP preview {}] {}: {}: {}", event,
+                                diagnostic.code, entity, diagnostic.reason));
+                    });
         if (result == Private::StepPartialPreviewResult::Aborted)
             return {};
 

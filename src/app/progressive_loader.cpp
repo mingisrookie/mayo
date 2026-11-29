@@ -111,6 +111,64 @@ QString loadingTr(const char* source)
     return QCoreApplication::translate("Mayo::ProgressiveLoader", source);
 }
 
+QString loadingReportPath()
+{
+    QString path = qEnvironmentVariable("MAYO_LOADING_REPORT");
+    if (path.isEmpty()) {
+        path = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
+                + "/loading-reports/latest-loading.json";
+    }
+    return QFileInfo(path).absoluteFilePath();
+}
+
+// Import warnings are normally collected until conversion returns. These
+// diagnostic events instead reach disk synchronously before entering the
+// fallback, so a still-loading or interrupted large file leaves useful evidence.
+class LoadingDiagnostics {
+public:
+    LoadingDiagnostics(const QString& path, const FilePath& source, Clock::time_point start)
+        : m_file(path), m_start(start)
+    {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        if (!m_file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            AppModule::get()->emitWarning("Could not create loading diagnostic log: " + path.toStdString());
+            return;
+        }
+        QJsonObject event;
+        event["event"] = "load_started";
+        event["file"] = filepathTo<QString>(source);
+        this->write(std::move(event));
+    }
+
+    void emitMessage(MessageType type, std::string_view message)
+    {
+        QJsonObject event;
+        event["event"] = "transfer_diagnostic";
+        event["type"] = type == MessageType::Warning ? "warning" : "info";
+        event["message"] = QString::fromUtf8(message.data(), int(message.size()));
+        this->write(std::move(event));
+        AppModule::get()->emitMessage(type, message);
+    }
+
+private:
+    void write(QJsonObject event)
+    {
+        if (!m_file.isOpen())
+            return;
+        event["elapsed_ms"] = elapsedMs(m_start);
+        event["time_utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        const QByteArray bytes = QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n';
+        if (m_file.write(bytes) != bytes.size() || !m_file.flush()) {
+            const QString path = m_file.fileName();
+            m_file.close();
+            AppModule::get()->emitWarning("Could not write loading diagnostic log: " + path.toStdString());
+        }
+    }
+
+    QFile m_file;
+    Clock::time_point m_start;
+};
+
 // The registry is UI-thread only. No worker ever looks up a document in Application
 // or a task in TaskManager, whose maps are also UI-thread affine.
 int activeLoadCount = 0;
@@ -197,6 +255,10 @@ struct LoadingSession {
     std::size_t queuedBytes = 0;
     std::size_t peakQueuedBytes = 0;
     std::atomic<bool> canceled{false};
+    // Source-document ownership ends before optional detached-cache I/O. The
+    // UI may publish the document after this release/acquire handoff while the
+    // same worker finishes serializing its independent mesh snapshots.
+    std::atomic<bool> documentReady{false};
     std::atomic<bool> workerDone{false};
     std::atomic<std::size_t> geometryTotal{0};
     std::atomic<std::size_t> geometryCompleted{0};
@@ -216,8 +278,11 @@ struct LoadingSession {
     double queueWaitMs = 0.;
     double firstFrameWaitMs = 0.;
     double conversionPreviewMs = 0.;
+    double finalMeshMs = 0.;
+    double cacheSnapshotMs = 0.;
     PreviewMeshPipeline::Statistics meshStatistics;
     double cpuStartMs = processCpuTimeMs();
+    double documentReadyMs = -1.;
     double workerMs = 0.;
     std::size_t products = 0;
     std::size_t triangles = 0;
@@ -386,11 +451,24 @@ public:
         const QByteArray fingerprintParameters = parameterFingerprint(*params, meshing,
             context->guiApp()->application()->autoExpandCompoundToAssembly());
         const auto session = m_session;
+        m_reportPath = loadingReportPath();
+        m_diagnosticLogPath = m_reportPath + ".events.jsonl";
+        if (qEnvironmentVariable("MAYO_LOADING_REPORT").isEmpty()) {
+            // Independent default sessions must not truncate or interleave one
+            // another's live diagnostics. Explicit report paths retain the
+            // predictable sidecar name used by command-line investigations.
+            m_diagnosticLogPath = QFileInfo(m_reportPath).absolutePath() + "/loading-"
+                    + QDateTime::currentDateTimeUtc().toString("yyyyMMdd-HHmmss-zzz") + '-'
+                    + QString::number(QCoreApplication::applicationPid()) + '-'
+                    + QString::number(doc->identifier()) + ".events.jsonl";
+        }
+        const QString diagnosticLog = m_diagnosticLogPath;
         const bool progressive = m_progressive;
         const bool cacheEnabled = m_cacheEnabled && params->format == IO::Format_STEP;
         const std::size_t meshWorkers = previewWorkerCount();
         m_taskId = context->taskMgr()->newTask([=](TaskProgress* progress) {
             const auto canceled = [=] { return session->canceled.load() || progress->isAbortRequested(); };
+            LoadingDiagnostics diagnostics(diagnosticLog, path, session->start);
             std::vector<PreviewPtr> cacheContents;
             std::size_t cacheBytes = 0;
             bool cacheAdmissible = cacheEnabled;
@@ -502,6 +580,9 @@ public:
                         .setTaskProgress(progress)
                         .setPartialShape(std::move(partialShape))
                         .setGeometryProgress(std::move(geometryProgress))
+                        .setTransferDiagnostic([&](MessageType type, std::string_view message) {
+                            diagnostics.emitMessage(type, message);
+                        })
                         .setStageFinished([=](IO::System::ImportStage stage, double ms) {
                             session->stageMs[std::size_t(stage)] += ms;
                         })
@@ -522,36 +603,64 @@ public:
                         })
                         .setEntityPostProcess([&](TDF_Label label, TaskProgress* subProgress) {
                             const bool previewedDuringConversion = session->geometryTotal.load() > 0;
-                            if (!progressive || session->cacheHit
-                                    || (previewedDuringConversion && (!cacheAdmissible || cacheKey.isEmpty()))) {
+                            if (!progressive) {
                                 BRepMeshingUtils::compute(label, meshing, subProgress);
                                 return;
                             }
-                            const auto result = ProgressiveMesh::compute(label, meshing, subProgress,
-                                [&](MeshPreview&& preview) {
-                                    preview.rootBounds = session->bounds;
-                                    if (!previewedDuringConversion) {
-                                        preview.productId = ++session->products;
-                                        session->triangles += preview.triangleCount;
-                                        session->instances += preview.instances.size();
+                            const auto computeFinal = [&] {
+                                const auto start = Clock::now();
+                                const auto result = ProgressiveMesh::computeFinal(label, meshing, subProgress, canceled);
+                                session->finalMeshMs += elapsedMs(start);
+                                return result;
+                            };
+                            if (session->cacheHit
+                                    || (previewedDuringConversion && (!cacheAdmissible || cacheKey.isEmpty()))) {
+                                if (computeFinal() == ProgressiveMesh::Result::Aborted)
+                                    session->cancel();
+                                return;
+                            }
+                            const auto publish = [&](MeshPreview&& preview) {
+                                preview.rootBounds = session->bounds;
+                                if (!previewedDuringConversion) {
+                                    preview.productId = ++session->products;
+                                    session->triangles += preview.triangleCount;
+                                    session->instances += preview.instances.size();
+                                }
+                                auto packet = std::make_shared<const MeshPreview>(std::move(preview));
+                                if (cacheAdmissible && !cacheKey.isEmpty()) {
+                                    cacheBytes += packet->estimatedBytes;
+                                    if (cacheBytes <= std::size_t(PreviewCache::MaxFileBytes))
+                                        cacheContents.push_back(packet);
+                                    else {
+                                        cacheAdmissible = false;
+                                        cacheContents.clear();
                                     }
-                                    auto packet = std::make_shared<const MeshPreview>(std::move(preview));
-                                    if (cacheAdmissible && !cacheKey.isEmpty()) {
-                                        cacheBytes += packet->estimatedBytes;
-                                        if (cacheBytes <= std::size_t(PreviewCache::MaxFileBytes))
-                                            cacheContents.push_back(packet);
-                                        else {
-                                            cacheAdmissible = false;
-                                            cacheContents.clear();
-                                        }
-                                    }
-                                    // Early conversion snapshots are already visible. Build
-                                    // styled final-quality cache data without displaying a
-                                    // second copy of every occurrence in the current session.
-                                    if (previewedDuringConversion)
-                                        return !canceled();
-                                    return session->enqueue(std::move(packet), progress);
-                                }, canceled);
+                                }
+                                // Early conversion snapshots are already visible. Build
+                                // styled final-quality cache data without displaying a
+                                // second copy of every occurrence in the current session.
+                                if (previewedDuringConversion)
+                                    return !canceled();
+                                return session->enqueue(std::move(packet), progress);
+                            };
+                            // Conversion previews already keep the view populated. Mesh
+                            // the complete source once at the requested final quality,
+                            // then copy its existing meshes for the reusable cache. Do
+                            // not start a separate mesher for each cached product.
+                            auto result = ProgressiveMesh::Result::Completed;
+                            if (previewedDuringConversion) {
+                                result = computeFinal();
+                                if (result == ProgressiveMesh::Result::Completed) {
+                                    const auto snapshotStart = Clock::now();
+                                    // Final meshing has consumed this progress portion;
+                                    // cache extraction must not advance it a second time.
+                                    result = ProgressiveMesh::snapshotMeshed(label, nullptr, publish, canceled);
+                                    session->cacheSnapshotMs += elapsedMs(snapshotStart);
+                                }
+                            }
+                            else {
+                                result = ProgressiveMesh::compute(label, meshing, subProgress, publish, canceled);
+                            }
                             if (result == ProgressiveMesh::Result::Aborted)
                                 session->cancel();
                         })
@@ -567,13 +676,32 @@ public:
                         finishPreviewWork();
                     }
                 }
+                if (session->success && !canceled()) {
+                    // No code below this point reads or changes the source document,
+                    // its labels, geometry or triangulations. Cache packets own deep
+                    // copies, so exact-model publication need not wait for disk I/O.
+                    session->documentReadyMs = elapsedMs(session->start);
+                    session->documentReady.store(true);
+                }
                 if (session->success && selfContained && cacheAdmissible && !session->cacheHit
                         && !cacheKey.isEmpty() && !cacheContents.empty() && !canceled()) {
                     progress->setStep("Saving reusable preview");
                     const auto writeStart = Clock::now();
-                    // A source edited while the import was running must not populate an old key.
-                    if (cacheKey == sourceFingerprint(path, fingerprintParameters, canceled))
-                        session->cacheSaved = PreviewCache().save(cacheKey, cacheContents, canceled);
+                    try {
+                        // A source edited during import must not populate an old key.
+                        if (cacheKey == sourceFingerprint(path, fingerprintParameters, canceled))
+                            session->cacheSaved = PreviewCache().save(cacheKey, cacheContents, canceled);
+                    }
+                    catch (const Standard_Failure& err) {
+                        AppModule::get()->emitWarning(err.GetMessageString()
+                            ? err.GetMessageString() : "Could not save the optional preview cache");
+                    }
+                    catch (const std::exception& err) {
+                        AppModule::get()->emitWarning(err.what());
+                    }
+                    catch (...) {
+                        AppModule::get()->emitWarning("Could not save the optional preview cache");
+                    }
                     session->cacheWriteMs = elapsedMs(writeStart);
                 }
             }
@@ -659,6 +787,7 @@ private:
         const auto uiStart = Clock::now();
         const bool workerDone = m_session->workerDone.load()
                 && m_context->taskMgr()->waitForDone(m_taskId, 0);
+        const bool documentReady = m_session->documentReady.load();
         if (m_session->canceled) {
             m_session->discardPreviews();
             if (workerDone) {
@@ -676,14 +805,15 @@ private:
             }
         }
 
-        if (workerDone && !m_exactPublished) {
-            if (!m_session->success) {
-                m_guiDoc->cancelProgressiveLoading();
-                this->finish(false);
-                return;
-            }
+        if (workerDone && !m_session->success) {
+            m_guiDoc->cancelProgressiveLoading();
+            this->finish(false);
+            return;
+        }
+        if (documentReady && !m_exactPublished) {
             m_session->discardPreviews();
             const auto publishStart = Clock::now();
+            m_exactPublicationAt = elapsedMs(m_session->start);
             m_exactPublicationStarted = true;
             m_document->addEntityTreeNodeSequence(m_session->entities);
             m_treePublishMs += elapsedMs(publishStart);
@@ -692,7 +822,7 @@ private:
                 m_guiDoc->endProgressiveLoading();
             this->setBanner(loadingTr("Preparing exact model... Rotation and zoom remain available."));
         }
-        if (m_progressive && !workerDone) {
+        if (m_progressive && !documentReady && !workerDone) {
             const size_t initialCount = m_guiDoc->previewDisplayedCount();
             // Drain several cheap products in a frame, rather than artificially limiting
             // large assemblies to one product every 16 ms. Only one product may be queued
@@ -741,6 +871,14 @@ private:
             if (hierarchyPending)
                 return;
 
+            if (m_presentationCompleteAt < 0.)
+                m_presentationCompleteAt = elapsedMs(m_session->start);
+            // Keep the existing cancellation/close ownership until the task
+            // has stopped. Cache I/O now overlaps final presentation, but any
+            // remaining cache work is still included in the real ready time.
+            if (!workerDone)
+                return;
+
             if (m_readyAt < 0.) {
                 m_readyAt = elapsedMs(m_session->start);
                 // Allow the scheduled paint event to report an actual rendered frame.
@@ -757,6 +895,7 @@ private:
         QJsonObject json;
         json["schema"] = 1;
         json["file"] = filepathTo<QString>(m_path);
+        json["diagnostic_log"] = m_diagnosticLogPath;
         json["status"] = ok ? "complete" : (m_session->canceled && !m_displayFailed ? "canceled" : "failed");
         json["occt_version"] = OCC_VERSION_COMPLETE;
         json["progressive"] = m_progressive;
@@ -772,6 +911,8 @@ private:
         json["preview_queue_wait_ms"] = m_session->queueWaitMs;
         json["first_frame_handoff_ms"] = m_session->firstFrameWaitMs;
         json["conversion_preview_ms"] = m_session->conversionPreviewMs;
+        json["bulk_final_mesh_ms"] = m_session->finalMeshMs;
+        json["cache_snapshot_ms"] = m_session->cacheSnapshotMs;
         const auto& meshStats = m_session->meshStatistics;
         json["preview_worker_count"] = double(meshStats.workerCount);
         json["preview_max_inflight_jobs"] = double(meshStats.maxInFlight);
@@ -789,6 +930,16 @@ private:
         json["first_frame_before_geometry_complete"] = m_firstFrameBeforeGeometryComplete
                 && geometryCompleteMs >= 0. && m_firstFrameMs < geometryCompleteMs;
         json["worker_complete_ms"] = m_session->workerMs;
+        json["document_ready_ms"] = m_session->documentReadyMs >= 0.
+                ? QJsonValue(m_session->documentReadyMs) : QJsonValue(QJsonValue::Null);
+        json["exact_publication_ms"] = m_exactPublicationAt >= 0.
+                ? QJsonValue(m_exactPublicationAt) : QJsonValue(QJsonValue::Null);
+        json["presentation_complete_ms"] = m_presentationCompleteAt >= 0.
+                ? QJsonValue(m_presentationCompleteAt) : QJsonValue(QJsonValue::Null);
+        json["final_presentation_ms"] = m_presentationCompleteAt >= 0. && m_exactPublicationAt >= 0.
+                ? QJsonValue(m_presentationCompleteAt - m_exactPublicationAt) : QJsonValue(QJsonValue::Null);
+        json["progressive_redraws"] = double(m_guiDoc->progressiveRedrawCount());
+        json["final_progressive_redraws"] = double(m_guiDoc->progressiveFinalRedrawCount());
         json["first_frame_ms"] = m_firstFrameMs >= 0. ? QJsonValue(m_firstFrameMs) : QJsonValue(QJsonValue::Null);
         json["preview_before_worker_complete"] = m_previewBeforeWorkerDone;
         json["ready_ms"] = m_readyAt >= 0. ? QJsonValue(m_readyAt) : QJsonValue(QJsonValue::Null);
@@ -804,13 +955,7 @@ private:
         json["peak_queued_preview_bytes"] = double(m_session->peakQueuedBytes);
         json["process_peak_memory_bytes"] = double(processPeakMemory());
 
-        QString path = qEnvironmentVariable("MAYO_LOADING_REPORT");
-        if (path.isEmpty()) {
-            const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
-                    + "/loading-reports";
-            QDir().mkpath(dir);
-            path = dir + "/latest-loading.json";
-        }
+        const QString& path = m_reportPath;
         QDir().mkpath(QFileInfo(path).absolutePath());
         QSaveFile out(path);
         if (out.open(QIODevice::WriteOnly)) {
@@ -844,6 +989,8 @@ private:
     IAppContext* m_context = nullptr;
     DocumentPtr m_document;
     FilePath m_path;
+    QString m_reportPath;
+    QString m_diagnosticLogPath;
     std::shared_ptr<LoadingSession> m_session;
     GuiDocument* m_guiDoc = nullptr;
     QTimer* m_timer = nullptr;
@@ -861,6 +1008,8 @@ private:
     bool m_firstFrameBeforeGeometryComplete = false;
     std::size_t m_geometryCompletedAtFirstFrame = 0;
     double m_firstFrameMs = -1.;
+    double m_exactPublicationAt = -1.;
+    double m_presentationCompleteAt = -1.;
     double m_readyAt = -1.;
     double m_presentationCpuMs = 0.;
     double m_treePublishMs = 0.;

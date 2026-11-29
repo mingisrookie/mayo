@@ -138,6 +138,7 @@ public:
         // the complete XDE document or its labels can be safely published.
         Reader::PartialShapeCallback partialShape;
         Reader::GeometryProgressCallback geometryProgress;
+        Reader::TransferDiagnosticCallback transferDiagnostic;
 
         // Invoked after the complete geometry/attribute transfer and before meshing.
         std::function<void(const NCollection_Sequence<TDF_Label>&, const Reader&)> transferCompleted;
@@ -162,6 +163,7 @@ public:
         ArgsImport& setStageFinished(std::function<void(ImportStage, double)> fn);
         ArgsImport& setPartialShape(Reader::PartialShapeCallback fn);
         ArgsImport& setGeometryProgress(Reader::GeometryProgressCallback fn);
+        ArgsImport& setTransferDiagnostic(Reader::TransferDiagnosticCallback fn);
         ArgsImport& setTransferCompleted(std::function<void(const NCollection_Sequence<TDF_Label>&, const Reader&)> fn);
         ArgsImport& setPublishEntities(std::function<void(const NCollection_Sequence<TDF_Label>&)> fn);
     };

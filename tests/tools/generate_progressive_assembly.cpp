@@ -10,6 +10,7 @@
 #include "../../src/base/application.h"
 #include "../../src/base/brep_utils.h"
 #include "../../src/base/document.h"
+#include "../step_fixture_empty_product.h"
 
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -103,6 +104,36 @@ int main(int argc, char** argv)
         if (!manifest)
             throw std::runtime_error("Cannot write synthetic fixture manifest");
         std::cout << "VERIFIED progressive STEP: roots=1 products=64 instances=" << solids << '\n';
+
+        // Keep nested-512.step unchanged for direct v3/v4 timing comparisons.
+        // The separate regression fixture mirrors AP214 files which also carry
+        // a metadata-only top-level document product with a PDS but no SDR.
+        const auto emptyRootFilepath = directory / "nested-512-empty-root.step";
+        const auto extra = Mayo::Tests::appendExtraProductFixture(filepath, emptyRootFilepath);
+        const auto emptyRootDoc = app->newDocument();
+        STEPCAFControl_Reader emptyRootReader;
+        if (emptyRootReader.ReadFile(emptyRootFilepath.string().c_str()) != IFSelect_RetDone
+                || emptyRootReader.NbRootsForTransfer() != 2 || !emptyRootReader.Transfer(emptyRootDoc))
+            throw std::runtime_error("Cannot re-import the synthetic assembly with an empty STEP root");
+        TDF_LabelSequence geometryRoots;
+        emptyRootDoc->xcaf().shapeTool()->GetFreeShapes(geometryRoots);
+        if (geometryRoots.Length() != 1)
+            throw std::runtime_error("An empty STEP document product must not create an extra geometric root");
+        int emptyRootSolids = 0;
+        for (TopExp_Explorer it(Mayo::XCaf::shape(geometryRoots.First()), TopAbs_SOLID); it.More(); it.Next())
+            ++emptyRootSolids;
+        if (emptyRootSolids != productCount * gridCount)
+            throw std::runtime_error("Empty-root STEP fixture changed the assembly occurrence count");
+        std::ofstream emptyRootManifest(directory / "fixture-empty-root.json");
+        emptyRootManifest << "{\n  \"file\": \"nested-512-empty-root.step\",\n  \"roots\": 2,\n"
+                          << "  \"geometryRoots\": 1,\n  \"emptyRoots\": 1,\n  \"products\": 64,\n"
+                          << "  \"instances\": 512,\n  \"emptyProductEntity\": "
+                          << extra.productDefinition << "\n}\n";
+        if (!emptyRootManifest)
+            throw std::runtime_error("Cannot write empty-root fixture manifest");
+        std::cout << "VERIFIED empty-root STEP: roots=2 geometryRoots=1 products=64 instances="
+                  << emptyRootSolids << " emptyProduct=#" << extra.productDefinition << '\n';
+        app->closeDocument(emptyRootDoc);
         app->closeDocument(checkDoc);
         app->closeDocument(doc);
         return 0;

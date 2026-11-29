@@ -13,6 +13,7 @@
 #include "../src/base/mesh_utils.h"
 
 #include <BRepBuilderAPI_Copy.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeSphere.hxx>
 #include <BRepTools.hxx>
@@ -23,6 +24,8 @@
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
+#include <TopoDS_Shell.hxx>
+#include <gp_Circ.hxx>
 
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QDataStream>
@@ -83,10 +86,37 @@ TopoDS_Compound compoundOf(const TopoDS_Shape& first, const TopoDS_Shape& second
     return compound;
 }
 
+void addMeshPreparationData()
+{
+    QTest::addColumn<bool>("wholeRoot");
+    QTest::newRow("incremental products") << false;
+    QTest::newRow("whole root then snapshot") << true;
+}
+
+ProgressiveMesh::Result prepareSnapshots(
+        const TDF_Label& label, const BRepMeshingOptions& options,
+        const ProgressiveMesh::Publish& publish, bool wholeRoot)
+{
+    if (wholeRoot) {
+        const auto result = ProgressiveMesh::computeFinal(label, options, nullptr);
+        if (result != ProgressiveMesh::Result::Completed)
+            return result;
+        return ProgressiveMesh::snapshotMeshed(label, nullptr, publish);
+    }
+
+    return ProgressiveMesh::compute(label, options, nullptr, publish);
+}
+
 } // namespace
+
+void TestApp::ProgressiveMesh_sharedInstances_test_data()
+{
+    addMeshPreparationData();
+}
 
 void TestApp::ProgressiveMesh_sharedInstances_test()
 {
+    QFETCH(bool, wholeRoot);
     ProgressiveFixture fixture;
     const auto shapeTool = fixture.doc->xcaf().shapeTool();
     TopoDS_Shape placedPart = BRepPrimAPI_MakeBox(10, 20, 30);
@@ -101,10 +131,10 @@ void TestApp::ProgressiveMesh_sharedInstances_test()
     shapeTool->UpdateAssemblies();
 
     std::vector<MeshPreview> previews;
-    const auto result = ProgressiveMesh::compute(root, {}, nullptr, [&](MeshPreview&& preview) {
+    const auto result = prepareSnapshots(root, {}, [&](MeshPreview&& preview) {
         previews.push_back(std::move(preview));
         return true;
-    });
+    }, wholeRoot);
     QVERIFY(result == ProgressiveMesh::Result::Completed);
     QCOMPARE(previews.size(), std::size_t(1));
     const MeshPreview& preview = previews.front();
@@ -122,16 +152,22 @@ void TestApp::ProgressiveMesh_sharedInstances_test()
     QVERIFY(!preview.rootBounds.IsVoid());
 }
 
+void TestApp::ProgressiveMesh_detachedSnapshots_test_data()
+{
+    addMeshPreparationData();
+}
+
 void TestApp::ProgressiveMesh_detachedSnapshots_test()
 {
+    QFETCH(bool, wholeRoot);
     ProgressiveFixture fixture;
     const TopoDS_Shape source = BRepPrimAPI_MakeSphere(20);
     const TDF_Label label = fixture.addShape(source);
     MeshPreview preview;
-    QVERIFY(ProgressiveMesh::compute(label, {}, nullptr, [&](MeshPreview&& value) {
+    QVERIFY(prepareSnapshots(label, {}, [&](MeshPreview&& value) {
         preview = std::move(value);
         return true;
-    }) == ProgressiveMesh::Result::Completed);
+    }, wholeRoot) == ProgressiveMesh::Result::Completed);
     QVERIFY(!preview.shape.IsNull());
 
     const TopoDS_Face sourceFace = TopoDS::Face(TopExp_Explorer(source, TopAbs_FACE).Current());
@@ -209,8 +245,14 @@ void TestApp::ProgressiveMesh_detachedConversionProduct_test()
         [] { return true; }).shape.IsNull());
 }
 
+void TestApp::ProgressiveMesh_rootTolerance_test_data()
+{
+    addMeshPreparationData();
+}
+
 void TestApp::ProgressiveMesh_rootTolerance_test()
 {
+    QFETCH(bool, wholeRoot);
     ProgressiveFixture fixture;
     const TopoDS_Shape small = BRepPrimAPI_MakeSphere(4);
     TopoDS_Shape large = BRepPrimAPI_MakeSphere(50);
@@ -225,10 +267,10 @@ void TestApp::ProgressiveMesh_rootTolerance_test()
     const auto label = fixture.addShape(compound);
 
     std::vector<MeshPreview> previews;
-    QVERIFY(ProgressiveMesh::compute(label, options, nullptr, [&](MeshPreview&& preview) {
+    QVERIFY(prepareSnapshots(label, options, [&](MeshPreview&& preview) {
         previews.push_back(std::move(preview));
         return true;
-    }) == ProgressiveMesh::Result::Completed);
+    }, wholeRoot) == ProgressiveMesh::Result::Completed);
     QCOMPARE(previews.size(), std::size_t(2));
     QCOMPARE(triangleCount(compound), triangleCount(reference));
     QCOMPARE(previews[0].triangleCount + previews[1].triangleCount, triangleCount(reference));
@@ -258,8 +300,14 @@ void TestApp::ProgressiveMesh_cancel_test()
     QCOMPARE(triangleCount(second), std::size_t(0));
 }
 
+void TestApp::ProgressiveMesh_faceStyles_test_data()
+{
+    addMeshPreparationData();
+}
+
 void TestApp::ProgressiveMesh_faceStyles_test()
 {
+    QFETCH(bool, wholeRoot);
     ProgressiveFixture fixture;
     const TopoDS_Shape source = BRepPrimAPI_MakeBox(10, 20, 30);
     const TDF_Label label = fixture.addShape(source);
@@ -269,10 +317,10 @@ void TestApp::ProgressiveMesh_faceStyles_test()
     colorTool->SetColor(label, Quantity_NOC_BLUE, XCAFDoc_ColorSurf);
     colorTool->SetColor(faceLabel, Quantity_NOC_RED, XCAFDoc_ColorSurf);
     MeshPreview preview;
-    QVERIFY(ProgressiveMesh::compute(label, {}, nullptr, [&](MeshPreview&& value) {
+    QVERIFY(prepareSnapshots(label, {}, [&](MeshPreview&& value) {
         preview = std::move(value);
         return true;
-    }) == ProgressiveMesh::Result::Completed);
+    }, wholeRoot) == ProgressiveMesh::Result::Completed);
     QVERIFY(preview.color.has_value());
     QVERIFY(preview.color->GetRGB().IsEqual(Quantity_Color(Quantity_NOC_BLUE)));
     QCOMPARE(preview.faceStyles.size(), std::size_t(1));
@@ -311,6 +359,132 @@ void TestApp::ProgressiveMesh_infiniteBounds_test()
     QCOMPARE(previews.size(), std::size_t(1));
     QCOMPARE(previews.front().triangleCount, std::size_t(12));
     QVERIFY(!BRep_Tool::Surface(infinite).IsNull());
+
+    // The cache-only pass must not try to mesh the unbounded source surface.
+    const std::string sourceBefore = BRepUtils::shapeToString(XCaf::shape(root));
+    previews.clear();
+    QVERIFY(ProgressiveMesh::snapshotMeshed(root, nullptr, [&](MeshPreview&& preview) {
+        previews.push_back(std::move(preview));
+        return true;
+    }) == ProgressiveMesh::Result::Completed);
+    QCOMPARE(previews.size(), std::size_t(1));
+    QCOMPARE(previews.front().triangleCount, std::size_t(12));
+    QCOMPARE(BRepUtils::shapeToString(XCaf::shape(root)), sourceBefore);
+}
+
+void TestApp::ProgressiveMesh_snapshotMeshed_noMutation_test()
+{
+    ProgressiveFixture fixture;
+    const TopoDS_Shape source = BRepPrimAPI_MakeSphere(20);
+    const TDF_Label label = fixture.addShape(source);
+    int published = 0;
+    QVERIFY(ProgressiveMesh::snapshotMeshed(label, nullptr, [&](MeshPreview&&) {
+        ++published;
+        return true;
+    }) == ProgressiveMesh::Result::Completed);
+    QCOMPARE(published, 0);
+    QCOMPARE(triangleCount(source), std::size_t(0)); // No implicit mesh generation.
+
+    BRepMeshingOptions precise;
+    precise.quality = BRepMeshingOptions::Quality::VeryPrecise;
+    BRepMeshingUtils::compute(source, precise);
+    const auto sourceFace = TopoDS::Face(TopExp_Explorer(source, TopAbs_FACE).Current());
+    TopLoc_Location location;
+    const auto sourceMesh = BRep_Tool::Triangulation(sourceFace, location);
+    QVERIFY(sourceMesh);
+    const std::string sourceBefore = BRepUtils::shapeToString(source);
+    const double deflectionBefore = sourceMesh->Deflection();
+    const bool hadNormals = sourceMesh->HasNormals();
+
+    MeshPreview preview;
+    QVERIFY(ProgressiveMesh::snapshotMeshed(label, nullptr, [&](MeshPreview&& value) {
+        ++published;
+        preview = std::move(value);
+        return true;
+    }) == ProgressiveMesh::Result::Completed);
+    QCOMPARE(published, 1);
+    QCOMPARE(preview.triangleCount, triangleCount(source));
+    QCOMPARE(BRep_Tool::Triangulation(sourceFace, location).get(), sourceMesh.get());
+    QCOMPARE(sourceMesh->Deflection(), deflectionBefore);
+    QCOMPARE(sourceMesh->HasNormals(), hadNormals);
+    QCOMPARE(BRepUtils::shapeToString(source), sourceBefore);
+    const auto snapshotFace = TopoDS::Face(TopExp_Explorer(preview.shape, TopAbs_FACE).Current());
+    const auto snapshotMesh = BRep_Tool::Triangulation(snapshotFace, location);
+    QVERIFY(snapshotMesh && snapshotMesh.get() != sourceMesh.get());
+    QVERIFY(snapshotMesh->HasNormals());
+    QVERIFY(BRep_Tool::Surface(snapshotFace).IsNull());
+}
+
+void TestApp::ProgressiveMesh_snapshotMeshed_cancel_test()
+{
+    ProgressiveFixture fixture;
+    const auto root = fixture.addShape(compoundOf(
+        BRepPrimAPI_MakeBox(10, 20, 30), BRepPrimAPI_MakeSphere(20)));
+    BRepMeshingUtils::compute(root, {});
+    const std::string sourceBefore = BRepUtils::shapeToString(XCaf::shape(root));
+    int published = 0;
+    QVERIFY(ProgressiveMesh::snapshotMeshed(root, nullptr, [&](MeshPreview&&) {
+        ++published;
+        return true;
+    }, [] { return true; }) == ProgressiveMesh::Result::Aborted);
+    QCOMPARE(published, 0);
+    QVERIFY(ProgressiveMesh::snapshotMeshed(root, nullptr, [&](MeshPreview&&) {
+        ++published;
+        return false;
+    }) == ProgressiveMesh::Result::Aborted);
+    QCOMPARE(published, 1);
+    QCOMPARE(BRepUtils::shapeToString(XCaf::shape(root)), sourceBefore);
+}
+
+void TestApp::ProgressiveMesh_computeFinal_unboundedAndWire_test()
+{
+    ProgressiveFixture fixture;
+    const TopoDS_Shape sphere = BRepPrimAPI_MakeSphere(20);
+    const TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(gp_Circ(gp::XOY(), 5));
+    TopoDS_Face infinite;
+    BRep_Builder builder;
+    builder.MakeFace(infinite, new Geom_CylindricalSurface(gp_Ax3(gp::XOY()), 3), Precision::Confusion());
+    TopoDS_Shell shell;
+    builder.MakeShell(shell);
+    builder.Add(shell, infinite);
+    const auto rootShape = compoundOf(compoundOf(sphere, shell), edge);
+    const auto root = fixture.addShape(rootShape);
+    const auto sourceSurface = BRep_Tool::Surface(infinite);
+    const auto sourceShape = rootShape.TShape();
+    const auto sourceShell = shell.TShape();
+
+    // Reference retains the same complete-root tolerance but excludes only the
+    // unsafe face. Compare both bounded-face and independent-edge mesh results.
+    BRepBuilderAPI_Copy copy(compoundOf(sphere, edge), true, false);
+    const TopoDS_Shape reference = copy.Shape();
+    const TopoDS_Edge referenceEdge = TopoDS::Edge(copy.ModifiedShape(edge));
+    const BRepMeshingOptions options;
+    const auto parameters = BRepMeshingUtils::parameters(rootShape, options);
+    BRepMeshingUtils::compute(reference, parameters);
+    QVERIFY(ProgressiveMesh::computeFinal(root, options, nullptr) == ProgressiveMesh::Result::Completed);
+    QCOMPARE(triangleCount(rootShape), triangleCount(reference));
+    QVERIFY(triangleCount(sphere) > 0);
+    QCOMPARE(rootShape.TShape().get(), sourceShape.get());
+    QCOMPARE(shell.TShape().get(), sourceShell.get());
+    QCOMPARE(BRep_Tool::Surface(infinite).get(), sourceSurface.get());
+    TopLoc_Location location;
+    QVERIFY(BRep_Tool::Triangulation(infinite, location).IsNull());
+    const auto polygon = BRep_Tool::Polygon3D(edge, location);
+    const auto referencePolygon = BRep_Tool::Polygon3D(referenceEdge, location);
+    QCOMPARE(polygon.IsNull(), referencePolygon.IsNull());
+    if (polygon)
+        QCOMPARE(polygon->NbNodes(), referencePolygon->NbNodes());
+
+    std::size_t count = 0;
+    QVERIFY(ProgressiveMesh::snapshotMeshed(root, nullptr, [&](MeshPreview&& preview) {
+        count += preview.triangleCount;
+        return true;
+    }) == ProgressiveMesh::Result::Completed);
+    QCOMPARE(count, triangleCount(reference));
+    const auto unchanged = BRepUtils::shapeToString(rootShape);
+    QVERIFY(ProgressiveMesh::computeFinal(root, options, nullptr, [] { return true; })
+            == ProgressiveMesh::Result::Aborted);
+    QCOMPARE(BRepUtils::shapeToString(rootShape), unchanged);
 }
 
 void TestApp::PreviewCache_roundTrip_test()

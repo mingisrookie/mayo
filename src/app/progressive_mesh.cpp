@@ -57,6 +57,46 @@ bool isUnboundedUnmeshedFace(const TopoDS_Face& face)
             || Precision::IsInfinite(vMin) || Precision::IsInfinite(vMax);
 }
 
+void appendFiniteMeshSubshapes(
+        const TopoDS_Shape& shape, TopoDS_Compound& compound,
+        const std::function<bool()>& isCanceled)
+{
+    if (shape.IsNull() || isCanceled())
+        return;
+
+    if (shape.ShapeType() < TopAbs_FACE) {
+        for (TopoDS_Iterator it(shape); it.More() && !isCanceled(); it.Next())
+            appendFiniteMeshSubshapes(it.Value(), compound, isCanceled);
+        return;
+    }
+
+    if (shape.ShapeType() == TopAbs_FACE && isUnboundedUnmeshedFace(TopoDS::Face(shape)))
+        return;
+
+    // Keep complete finite faces (and their shared edges), plus any independent
+    // wires/edges reached outside faces. Adding a source subshape to this local
+    // compound does not edit its topology or remove it from the source root.
+    BRep_Builder().Add(compound, shape);
+}
+
+TopoDS_Shape finiteMeshShape(const TopoDS_Shape& shape, const std::function<bool()>& isCanceled)
+{
+    bool needsFiltering = false;
+    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More() && !isCanceled(); it.Next()) {
+        if (isUnboundedUnmeshedFace(TopoDS::Face(it.Current()))) {
+            needsFiltering = true;
+            break;
+        }
+    }
+    if (!needsFiltering)
+        return shape;
+
+    TopoDS_Compound compound;
+    BRep_Builder().MakeCompound(compound);
+    appendFiniteMeshSubshapes(shape, compound, isCanceled);
+    return compound;
+}
+
 void addFiniteBounds(const TopoDS_Shape& shape, Bnd_Box& bounds)
 {
     if (shape.IsNull())
@@ -397,6 +437,62 @@ MeshPreview snapshotProduct(
     return preview;
 }
 
+ProgressiveMesh::Result processProducts(
+        const TDF_Label& labelEntity,
+        const BRepMeshingOptions* options,
+        TaskProgress* progress,
+        const ProgressiveMesh::Publish& publish,
+        const ProgressiveMesh::IsCanceled& isCanceled)
+{
+    using Result = ProgressiveMesh::Result;
+    const std::function<bool()> canceled = [&] {
+        return TaskProgress::isAbortRequested(progress) || (isCanceled && isCanceled());
+    };
+    if (canceled())
+        return Result::Aborted;
+
+    if (labelEntity.IsNull() || !XCaf::isShape(labelEntity))
+        return Result::Completed;
+
+    const TopoDS_Shape rootShape = XCaf::shape(labelEntity);
+    OccBRepMeshParameters parameters;
+    if (options)
+        parameters = BRepMeshingUtils::parameters(rootShape, *options);
+    const Bnd_Box rootBounds = ProgressiveMesh::finiteBounds(rootShape);
+    ProductCollector collector(canceled);
+    if (!collector.collect(labelEntity))
+        return Result::Aborted;
+
+    const double portion = collector.products.empty() ? 100. : 100. / collector.products.size();
+    for (std::size_t index = 0; index < collector.products.size(); ++index) {
+        if (canceled())
+            return Result::Aborted;
+
+        const Product& product = collector.products[index];
+        TaskProgress partProgress(progress, portion);
+        if (options) {
+            // The same protection applies when an unbounded face is nested
+            // inside a shell rather than stored as a standalone product.
+            const TopoDS_Shape meshShape = finiteMeshShape(product.shape, canceled);
+            BRepMeshingUtils::compute(meshShape, parameters, &partProgress, canceled);
+            if (canceled())
+                return Result::Aborted;
+        }
+
+        if (!publish || product.instances.empty())
+            continue;
+
+        MeshPreview preview = snapshotProduct(product, index + 1, rootBounds, canceled);
+        if (canceled())
+            return Result::Aborted;
+
+        if (!preview.shape.IsNull() && !publish(std::move(preview)))
+            return Result::Aborted;
+    }
+
+    return canceled() ? Result::Aborted : Result::Completed;
+}
+
 } // namespace
 
 Bnd_Box ProgressiveMesh::finiteBounds(const TopoDS_Shape& shape)
@@ -476,52 +572,38 @@ ProgressiveMesh::Result ProgressiveMesh::compute(
         const Publish& publish,
         const IsCanceled& isCanceled)
 {
+    return processProducts(labelEntity, &options, progress, publish, isCanceled);
+}
+
+ProgressiveMesh::Result ProgressiveMesh::snapshotMeshed(
+        const TDF_Label& labelEntity,
+        TaskProgress* progress,
+        const Publish& publish,
+        const IsCanceled& isCanceled)
+{
+    return processProducts(labelEntity, nullptr, progress, publish, isCanceled);
+}
+
+ProgressiveMesh::Result ProgressiveMesh::computeFinal(
+        const TDF_Label& labelEntity,
+        const BRepMeshingOptions& options,
+        TaskProgress* progress,
+        const IsCanceled& isCanceled)
+{
     const std::function<bool()> canceled = [&] {
         return TaskProgress::isAbortRequested(progress) || (isCanceled && isCanceled());
     };
     if (canceled())
         return Result::Aborted;
-
     if (labelEntity.IsNull() || !XCaf::isShape(labelEntity))
         return Result::Completed;
 
     const TopoDS_Shape rootShape = XCaf::shape(labelEntity);
     const OccBRepMeshParameters parameters = BRepMeshingUtils::parameters(rootShape, options);
-    const Bnd_Box rootBounds = finiteBounds(rootShape);
-    ProductCollector collector(canceled);
-    if (!collector.collect(labelEntity))
+    const TopoDS_Shape meshShape = finiteMeshShape(rootShape, canceled);
+    if (canceled())
         return Result::Aborted;
-
-    const double portion = collector.products.empty() ? 100. : 100. / collector.products.size();
-    for (std::size_t index = 0; index < collector.products.size(); ++index) {
-        if (canceled())
-            return Result::Aborted;
-
-        const Product& product = collector.products[index];
-        TaskProgress partProgress(progress, portion);
-        // These imported surfaces have no finite region to tessellate and are
-        // intentionally hidden by Mayo's existing infinite-face protection.
-        // Preserve their original geometry without attempting an isolated mesh.
-        if (product.shape.ShapeType() == TopAbs_FACE
-                && isUnboundedUnmeshedFace(TopoDS::Face(product.shape)))
-        {
-            continue;
-        }
-        BRepMeshingUtils::compute(product.shape, parameters, &partProgress, canceled);
-        if (canceled())
-            return Result::Aborted;
-
-        if (!publish || product.instances.empty())
-            continue;
-
-        MeshPreview preview = snapshotProduct(product, index + 1, rootBounds, canceled);
-        if (canceled())
-            return Result::Aborted;
-
-        if (!preview.shape.IsNull() && !publish(std::move(preview)))
-            return Result::Aborted;
-    }
-
+    BRepMeshingUtils::compute(meshShape, parameters, progress, canceled);
     return canceled() ? Result::Aborted : Result::Completed;
 }
 
