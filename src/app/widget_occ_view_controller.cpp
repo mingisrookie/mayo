@@ -147,8 +147,7 @@ void WidgetOccViewController::setNavigationStyle(View3dNavigationStyle style)
 
 void WidgetOccViewController::redrawView()
 {
-    //V3dViewController::redrawView();
-    m_occView->redraw();
+    m_occView->redrawAfterCameraChange();
 }
 
 void WidgetOccViewController::startDynamicAction(V3dViewController::DynamicAction action)

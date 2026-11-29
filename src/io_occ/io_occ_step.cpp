@@ -23,6 +23,8 @@
 #include <Interface_Version.hxx>
 #include <STEPCAFControl_Controller.hxx>
 #include <fmt/format.h>
+#include <algorithm>
+#include <chrono>
 #include <stdexcept>
 
 namespace Mayo::IO {
@@ -172,13 +174,47 @@ NCollection_Sequence<TDF_Label> OccStepReader::transfer(DocumentPtr doc, TaskPro
                         this->emitTransferDiagnostic(fallback ? MessageType::Warning : MessageType::Info,
                             fmt::format("[STEP preview {}] {}: {}: {}", event,
                                 diagnostic.code, entity, diagnostic.reason));
+                    },
+                    [this](const Private::StepProductTiming& timing) {
+                        if (timing.event == Private::StepProductTiming::Event::Started) {
+                            this->emitTransferDiagnostic(MessageType::Info,
+                                fmt::format("[STEP product start] STEP #{}; ordinal={}/{}; instances={}",
+                                    timing.entityId, timing.ordinal, timing.totalProducts, timing.instances));
+                            return;
+                        }
+
+                        this->emitTransferDiagnostic(MessageType::Info,
+                            fmt::format("[STEP product timing] STEP #{}; ordinal={}/{}; transfer_ms={:.3f}; "
+                                        "copy_ms={:.3f}; publish_ms={:.3f}; transfer_ok={}; has_shape={}; canceled={}",
+                                timing.entityId, timing.ordinal, timing.totalProducts,
+                                timing.transferMs, timing.copyMs, timing.publishMs,
+                                timing.transferSucceeded, timing.hasShape, timing.canceled));
+                        auto operations = timing.operations;
+                        std::stable_sort(operations.begin(), operations.end(),
+                            [](const auto& left, const auto& right) { return left.elapsedMs > right.elapsedMs; });
+                        // The three largest progress-scope intervals locate a
+                        // slow product's active OCCT operation without logging
+                        // every face or allocating an unbounded trace.
+                        for (std::size_t i = 0; i < std::min(std::size_t(3), operations.size()); ++i) {
+                            this->emitTransferDiagnostic(MessageType::Info,
+                                fmt::format("[STEP product operation] STEP #{}; progress_scope={}; "
+                                            "observed_scope_ms={:.3f}; attribution=last-named-progress-scope",
+                                    timing.entityId, operations[i].progressScope, operations[i].elapsedMs));
+                        }
                     });
         if (result == Private::StepPartialPreviewResult::Aborted)
             return {};
 
         if (result == Private::StepPartialPreviewResult::Completed) {
             TaskProgress finalProgress(progress, 20.);
-            return Private::cafTransfer(*m_reader, doc, &finalProgress);
+            const auto start = std::chrono::steady_clock::now();
+            const auto labels = Private::cafTransfer(*m_reader, doc, &finalProgress);
+            const double elapsed = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start).count();
+            this->emitTransferDiagnostic(MessageType::Info,
+                fmt::format("[STEP assembly timing] final_document_transfer_ms={:.3f}; roots={}",
+                            elapsed, labels.Length()));
+            return labels;
         }
     }
 

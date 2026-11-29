@@ -39,6 +39,7 @@
 #include <StepShape_NonManifoldSurfaceShapeRepresentation.hxx>
 #include <StepShape_ShapeDefinitionRepresentation.hxx>
 #include <StepShape_ShapeRepresentation.hxx>
+#include <TColStd_HSequenceOfTransient.hxx>
 #include <TransferBRep.hxx>
 #include <Transfer_TransientProcess.hxx>
 #include <UnitsMethods.hxx>
@@ -52,7 +53,9 @@
 #include <XSAlgo_AlgoContainer.hxx>
 #endif
 
+#include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <exception>
 #include <unordered_map>
 #include <unordered_set>
@@ -67,6 +70,79 @@ namespace {
 constexpr std::size_t MaxProducts = 100000;
 constexpr std::size_t MaxOccurrences = 1000000;
 constexpr unsigned MaxDepth = 256;
+
+using ProfileClock = std::chrono::steady_clock;
+
+double profileElapsedMs(ProfileClock::time_point begin)
+{
+    return std::chrono::duration<double, std::milli>(ProfileClock::now() - begin).count();
+}
+
+class ProductProgressIndicator : public OccProgressIndicator {
+public:
+    explicit ProductProgressIndicator(TaskProgress* progress)
+        : OccProgressIndicator(progress)
+    {}
+
+    void beginProduct(StepProductTiming* timing)
+    {
+        m_timing = nullptr;
+        if (!timing)
+            return;
+        // Assign the potentially allocating name before publishing the pointer.
+        m_scope = "product transfer";
+        m_since = ProfileClock::now();
+        m_timing = timing;
+    }
+
+    void finishProduct()
+    {
+        // Detach before accounting, which may allocate. Even bad_alloc during
+        // unwinding must not leave a pointer to a destroyed product record.
+        StepProductTiming* timing = std::exchange(m_timing, nullptr);
+        this->accountInterval(timing);
+    }
+
+    void Show(const Message_ProgressScope& scope, bool force) override
+    {
+        if (m_timing && scope.Name() && m_scope != scope.Name()) {
+            this->accountInterval(m_timing);
+            m_scope = scope.Name();
+        }
+
+        OccProgressIndicator::Show(scope, force);
+    }
+
+private:
+    void accountInterval(StepProductTiming* timing)
+    {
+        if (!timing)
+            return;
+
+        const auto now = ProfileClock::now();
+        const double elapsed = std::chrono::duration<double, std::milli>(now - m_since).count();
+        auto& operations = timing->operations;
+        auto it = std::find_if(operations.begin(), operations.end(),
+                              [&](const auto& operation) { return operation.progressScope == m_scope; });
+        if (it != operations.end()) {
+            it->elapsedMs += elapsed;
+        }
+        else if (operations.size() < MaxOperationNames) {
+            operations.push_back({m_scope, elapsed});
+        }
+        else {
+            if (operations.size() == MaxOperationNames)
+                operations.push_back({"other progress scopes", 0});
+            operations.back().elapsedMs += elapsed;
+        }
+        m_since = now;
+    }
+
+    StepProductTiming* m_timing = nullptr;
+    static constexpr std::size_t MaxOperationNames = 64;
+    std::string m_scope;
+    ProfileClock::time_point m_since;
+};
 
 StepPartialPreviewDiagnostic makeDiagnostic(
         StepPartialPreviewDiagnostic::Kind kind,
@@ -611,7 +687,8 @@ StepPartialPreviewResult stepPartialPreview(
         TaskProgress* progress,
         const Reader::PartialShapeCallback& publish,
         const Reader::GeometryProgressCallback& geometryProgress,
-        const StepPartialPreviewDiagnosticCallback& diagnostic)
+        const StepPartialPreviewDiagnosticCallback& diagnostic,
+        const StepProductTimingCallback& productTiming)
 {
     const auto unsupported = [&](const char* code, std::string reason,
                                  const Handle(StepData_StepModel)& model = Handle(StepData_StepModel)(),
@@ -696,20 +773,66 @@ StepPartialPreviewResult stepPartialPreview(
 
     model->SetLocalLengthUnit(lengthUnit);
     const ScopedChildProductTransfer childProductTransfer(model);
+    // The public list API initializes the transfer actor and, on OCCT 7.9+,
+    // its shape-fix parameters. An empty, non-null list converts nothing.
+    // OCCT's own non-empty TransferList likewise begins once and then calls
+    // TransferOne(rec=true) for each product.
+    shapeReader.TransferList(new TColStd_HSequenceOfTransient);
     TaskProgress conversionProgress(progress, 80.);
-    const auto indicator = makeOccHandle<OccProgressIndicator>(&conversionProgress);
+    const auto indicator = makeOccHandle<ProductProgressIndicator>(&conversionProgress);
     Message_ProgressScope conversion(indicator->Start(), "STEP products", int(total));
     std::size_t completed = 0;
+    std::size_t ordinal = 0;
     for (int id : plan.leaves()) {
         if (TaskProgress::isAbortRequested(progress) || !conversion.More())
             return StepPartialPreviewResult::Aborted;
 
         const Product& product = plan.product(id);
-        const bool ok = shapeReader.TransferEntity(product.definition, conversion.Next());
-        if (TaskProgress::isAbortRequested(progress))
+        StepProductTiming timing;
+        if (productTiming) {
+            timing.entityId = model->IdentLabel(product.definition);
+            timing.modelIndex = id;
+            timing.ordinal = ++ordinal;
+            timing.totalProducts = total;
+            timing.instances = product.instances.size();
+            productTiming(timing);
+        }
+
+        auto started = productTiming ? ProfileClock::now() : ProfileClock::time_point();
+        indicator->beginProduct(productTiming ? &timing : nullptr);
+        bool ok = false;
+        try {
+            // Keep the recorded result and the original transient-process
+            // bindings. TransferEntity additionally calls ShapeResult(), which
+            // encodes edge regularity and appends a temporary top-level shape.
+            // The final ordinary STEPCAF transfer clears that temporary list
+            // and encodes regularity over the complete root again. Defer that
+            // work to the unchanged final transfer; a detached preview needs
+            // only the converted geometry available directly from its binder.
+            ok = transferReader->TransferOne(product.definition, true, conversion.Next()) != 0;
+        }
+        catch (...) {
+            // Message_ProgressScope destruction can issue another Show(). Do
+            // not leave it pointing to a product record destroyed by unwind.
+            indicator->finishProduct();
+            throw;
+        }
+        indicator->finishProduct();
+        if (productTiming)
+            timing.transferMs = profileElapsedMs(started);
+        timing.transferSucceeded = ok;
+        timing.event = StepProductTiming::Event::Completed;
+        timing.canceled = TaskProgress::isAbortRequested(progress);
+        if (timing.canceled) {
+            if (productTiming)
+                productTiming(timing);
             return StepPartialPreviewResult::Aborted;
-        if (!ok)
+        }
+        if (!ok) {
+            if (productTiming)
+                productTiming(timing);
             continue; // Retain OCCT's normal diagnostics/partial-import policy.
+        }
 
         ++completed;
         if (geometryProgress)
@@ -717,15 +840,27 @@ StepPartialPreviewResult stepPartialPreview(
 
         const TopoDS_Shape source = TransferBRep::ShapeResult(
                     transferReader->TransientProcess(), product.definition);
-        if (source.IsNull())
+        timing.hasShape = !source.IsNull();
+        if (source.IsNull()) {
+            if (productTiming)
+                productTiming(timing);
             continue;
+        }
 
         // A synchronous callback may mesh the preview. Copy topology, geometry
         // and any existing triangulations so it cannot change the transfer
         // bindings. copyGeom=true makes OCCT deep-copy Poly_Triangulation too.
+        if (productTiming)
+            started = ProfileClock::now();
         BRepBuilderAPI_Copy copy(source, true, true);
-        if (TaskProgress::isAbortRequested(progress))
+        if (productTiming)
+            timing.copyMs = profileElapsedMs(started);
+        timing.canceled = TaskProgress::isAbortRequested(progress);
+        if (timing.canceled) {
+            if (productTiming)
+                productTiming(timing);
             return StepPartialPreviewResult::Aborted;
+        }
 
         Reader::PartialShape packet;
         packet.shape = copy.Shape();
@@ -733,7 +868,15 @@ StepPartialPreviewResult stepPartialPreview(
         packet.productId = std::uint64_t(id);
         packet.completedProducts = completed;
         packet.totalProducts = total;
-        if (!publish(std::move(packet)))
+        if (productTiming)
+            started = ProfileClock::now();
+        const bool published = publish(std::move(packet));
+        if (productTiming)
+            timing.publishMs = profileElapsedMs(started);
+        timing.canceled = !published;
+        if (productTiming)
+            productTiming(timing);
+        if (!published)
             return StepPartialPreviewResult::Aborted;
     }
 
@@ -752,7 +895,8 @@ StepPartialPreviewResult stepPartialPreview(
         TaskProgress*,
         const Reader::PartialShapeCallback&,
         const Reader::GeometryProgressCallback&,
-        const StepPartialPreviewDiagnosticCallback& diagnostic)
+        const StepPartialPreviewDiagnosticCallback& diagnostic,
+        const StepProductTimingCallback&)
 {
     if (diagnostic) {
         StepPartialPreviewDiagnostic info;

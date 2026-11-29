@@ -4,6 +4,10 @@
 ****************************************************************************/
 
 #include "interaction_trace.h"
+#include "../base/occt_ncollection_indexed_datamap_of_stringstring.h"
+
+#include <Graphic3d_DiagnosticInfo.hxx>
+#include <V3d_View.hxx>
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
@@ -43,6 +47,8 @@ public:
     struct View {
         int documentId = -1;
         std::function<bool()> isLoading;
+        quint64 redrawCount = 0;
+        QJsonObject lastRedraw;
     };
 
     struct Input {
@@ -80,6 +86,7 @@ public:
         header["clock"] = "monotonic milliseconds since trace startup";
         header["input_boundary"] = "Qt input handler dispatch, excluding OS input delivery";
         header["frame_boundary"] = "OCCT redraw completed, excluding physical display presentation";
+        header["redraw_boundary"] = "Explicit widget redraw, including camera-dependent HLR update when needed; excludes Qt paint wait and physical display presentation";
         header["tree_paint_boundary"] = "queued callback after Qt viewport Paint handling, excluding physical display presentation";
         this->write(header);
     }
@@ -155,12 +162,53 @@ public:
     void frameRendered(QWidget* viewport)
     {
         const double completedMs = this->now();
+        const auto view = m_views.constFind(viewport);
         for (auto it = m_inputs.begin(); it != m_inputs.end(); ++it) {
             if (it->viewport.data() != viewport || it->frameComplete)
                 continue;
             it->frameComplete = true;
-            this->write(this->event(it.key(), it.value(), "frame_rendered", completedMs));
+            QJsonObject event = this->event(it.key(), it.value(), "frame_rendered", completedMs);
+            if (view != m_views.cend()) {
+                for (auto metric = view->lastRedraw.begin(); metric != view->lastRedraw.end(); ++metric)
+                    event[metric.key()] = metric.value();
+            }
+            this->write(event);
         }
+    }
+
+    void redrawCompleted(QWidget* viewport, const V3d_View& occView,
+                         const char* backend, double elapsedMs)
+    {
+        auto view = m_views.find(viewport);
+        if (view == m_views.end())
+            return;
+        QJsonObject metrics;
+        metrics["redraw_index"] = double(++view->redrawCount);
+        metrics["redraw_ms"] = elapsedMs;
+        metrics["view_backend"] = QString::fromLatin1(backend);
+        metrics["computed_mode"] = bool(occView.ComputedMode());
+        metrics["msaa_samples"] = occView.RenderingParams().NbMsaaSamples;
+        metrics["resolution_scale"] = double(occView.RenderingParams().RenderResolutionScale);
+        metrics["displayed_structures"] = occView.View()->NumberOfDisplayedStructures();
+        view->lastRedraw = metrics;
+
+        QJsonObject event = metrics;
+        event["event"] = "redraw_completed";
+        event["document_id"] = view->documentId;
+        event["phase"] = view->isLoading && view->isLoading() ? "loading" : "ready";
+        event["completed_ms"] = this->now();
+        if (view->redrawCount == 1) {
+            // Record the renderer used by the real view once, so a software
+            // renderer or unusual driver need not be guessed from frame times.
+            NCollection_IndexedDataMapOfStringString diagnostics;
+            occView.DiagnosticInformation(diagnostics, Graphic3d_DiagnosticInfo_Device);
+            QJsonObject device;
+            for (int i = 1; i <= diagnostics.Extent(); ++i)
+                device[QString::fromLatin1(diagnostics.FindKey(i).ToCString())] =
+                        QString::fromLatin1(diagnostics.FindFromIndex(i).ToCString());
+            event["graphics_device"] = device;
+        }
+        this->write(event);
     }
 
     void treeSynchronized(Token token, QWidget* viewport, int documentId,
@@ -326,6 +374,13 @@ void InteractionTrace::frameRendered(QWidget* viewport)
 {
     if (auto trace = state(false))
         trace->frameRendered(viewport);
+}
+
+void InteractionTrace::redrawCompleted(QWidget* viewport, const V3d_View& view,
+                                      const char* backend, double elapsedMs)
+{
+    if (auto trace = state(false))
+        trace->redrawCompleted(viewport, view, backend, elapsedMs);
 }
 
 void InteractionTrace::treeSynchronized(Token token, QWidget* treeViewport, int documentId,

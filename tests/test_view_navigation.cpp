@@ -15,6 +15,7 @@
 #include "../src/base/mesh_preview.h"
 #include "../src/base/quantity.h"
 #include "../src/graphics/graphics_shape_object_driver.h"
+#include "../src/graphics/opengl_utils.h"
 #include "../src/gui/gui_application.h"
 #include "../src/gui/gui_document.h"
 #include "../src/qtbackend/qt_animation_backend.h"
@@ -27,17 +28,20 @@
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRep_Builder.hxx>
 #include <Image_AlienPixMap.hxx>
+#include <OpenGl_FrameStats.hxx>
 #include <Poly_Triangulation.hxx>
 #include <TCollection_AsciiString.hxx>
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
+#include <QtGui/QKeyEvent>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QWheelEvent>
 #include <QtTest/QtTest>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <memory>
 
@@ -74,13 +78,68 @@ public:
     bool supportsWidgetOpacity() const override { return false; }
     void redraw() override
     {
-        this->v3dView()->Redraw();
-        ++renderedFrames;
-        this->signalFrameRendered.send();
+        ++redrawRequests;
+        if (deferredRedraw) {
+            this->update();
+            return;
+        }
+        this->renderFrame();
     }
 
     int renderedFrames = 0;
+    int redrawRequests = 0;
+    bool deferredRedraw = false;
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        if (deferredRedraw)
+            this->renderFrame();
+    }
+
+private:
+    void renderFrame()
+    {
+        this->renderView();
+        ++renderedFrames;
+        this->signalFrameRendered.send();
+    }
 };
+
+#if OCC_VERSION_HEX >= 0x070600
+// Count actual OCCT renderer entry, including V3d_View::Update() calls which
+// bypass IWidgetOccView and would be invisible to an application-only counter.
+class FrameCounter : public OpenGl_FrameStats {
+public:
+    void FrameStart(const OccHandle<Graphic3d_CView>& view, bool immediateOnly) override
+    {
+        if (!immediateOnly)
+            ++fullRedraws;
+        OpenGl_FrameStats::FrameStart(view, immediateOnly);
+    }
+
+    int fullRedraws = 0;
+};
+#endif
+
+#if OCC_VERSION_HEX >= 0x070800
+class HlrShape : public AIS_Shape {
+public:
+    using AIS_Shape::AIS_Shape;
+    int computations = 0;
+    gp_Dir lastDirection;
+
+protected:
+    void computeHLR(const OccHandle<Graphic3d_Camera>& camera,
+                    const OccHandle<TopLoc_Datum3D>& transform,
+                    const OccHandle<Prs3d_Presentation>& presentation) override
+    {
+        ++computations;
+        lastDirection = camera->Direction();
+        AIS_Shape::computeHLR(camera, transform, presentation);
+    }
+};
+#endif
 
 std::shared_ptr<const MeshPreview> makePreview()
 {
@@ -368,6 +427,233 @@ void TestViewNavigation::loadingWheelNavigationPreservesCamera_test()
     publishFinalModel(fixture);
     QVERIFY(sameCamera(camera, expected));
     QVERIFY(fixture.document->isLoading());
+}
+
+void TestViewNavigation::navigationDrawsOnce_test_data()
+{
+    QTest::addColumn<QString>("action");
+    QTest::addColumn<bool>("deferred");
+    QTest::addColumn<bool>("immediate");
+    for (const char* action : { "rotate", "pan", "zoom" }) {
+        for (bool deferred : { false, true }) {
+            for (bool immediate : { false, true }) {
+                const QByteArray name = QByteArray(action) + (deferred ? " deferred" : " native")
+                        + (immediate ? " default update" : " update already disabled");
+                QTest::newRow(name) << QString::fromLatin1(action) << deferred << immediate;
+            }
+        }
+    }
+}
+
+void TestViewNavigation::navigationDrawsOnce_test()
+{
+#if OCC_VERSION_HEX >= 0x070600
+    QFETCH(QString, action);
+    QFETCH(bool, deferred);
+    QFETCH(bool, immediate);
+    NavigationFixture fixture;
+    publishFinalModel(fixture);
+    fixture.document->setLoading(false);
+    fixture.controller->setNavigationStyle(View3dNavigationStyle::Mayo);
+    auto view = fixture.guiDocument->v3dView();
+    auto scene = fixture.guiDocument->graphicsScene();
+    scene->setSelectionMode(GraphicsScene::SelectionMode::Single);
+    const QPoint selectedPoint = findDetectedPosition(fixture, [](const GraphicsOwnerPtr& owner) {
+        return owner && !OccHandle<AIS_ViewCubeOwner>::DownCast(owner);
+    }, false);
+    QVERIFY(selectedPoint.x() >= 0);
+    scene->setOwnerSelected(scene->currentHighlightedOwner(), true);
+    QCOMPARE(scene->selectedCount(), 1);
+    const auto selectedOwner = scene->firstSelectedOwner();
+    const int msaa = view->RenderingParams().NbMsaaSamples;
+    const auto resolutionScale = view->RenderingParams().RenderResolutionScale;
+    const bool computedMode = view->ComputedMode();
+
+    fixture.inputView->deferredRedraw = deferred;
+    if (deferred) {
+        const int before = fixture.inputView->renderedFrames;
+        fixture.inputView->show();
+        QTRY_VERIFY(fixture.inputView->renderedFrames > before);
+        QCoreApplication::processEvents();
+    }
+    auto initialCamera = makeOccHandle<Graphic3d_Camera>();
+    initialCamera->Copy(view->Camera());
+    auto counter = makeOccHandle<FrameCounter>();
+    OpenGlUtils::glContext(view)->SetFrameStats(counter);
+    view->SetImmediateUpdate(immediate);
+    const int requestsBefore = fixture.inputView->redrawRequests;
+    const int framesBefore = fixture.inputView->renderedFrames;
+
+    const QPoint initialPosition(250, 190);
+    const auto position = [&](int i) { return initialPosition + QPoint(3 * i, 2 * i); };
+    Qt::MouseButtons buttons = action == "pan" ? Qt::RightButton : Qt::LeftButton;
+    fixture.sendMouse(QEvent::MouseButtonPress, initialPosition,
+                      action == "pan" ? Qt::RightButton : Qt::LeftButton, buttons);
+    if (action == "zoom") {
+        buttons |= Qt::RightButton;
+        fixture.sendMouse(QEvent::MouseButtonPress, initialPosition, Qt::RightButton, buttons);
+    }
+    constexpr int moves = 8;
+    for (int i = 1; i <= moves; ++i)
+        fixture.sendMouse(QEvent::MouseMove, position(i), Qt::NoButton, buttons);
+
+    // A burst may update the camera many times before Qt paints. None of those
+    // input handlers may render behind the widget's back. The fallback/native
+    // widget still performs exactly one real redraw per requested update.
+    const int requested = action == "pan" ? moves : moves - 1;
+    QCOMPARE(fixture.inputView->redrawRequests - requestsBefore, requested);
+    QCOMPARE(counter->fullRedraws, deferred ? 0 : requested);
+    if (deferred) {
+        QTRY_VERIFY(fixture.inputView->renderedFrames > framesBefore);
+        QCOMPARE(counter->fullRedraws, 1);
+    }
+    QCOMPARE(view->SetImmediateUpdate(immediate), immediate);
+    QCOMPARE(view->RenderingParams().NbMsaaSamples, msaa);
+    QCOMPARE(view->RenderingParams().RenderResolutionScale, resolutionScale);
+    QCOMPARE(view->ComputedMode(), computedMode);
+    QCOMPARE(scene->selectedCount(), 1);
+    QVERIFY(scene->firstSelectedOwner() == selectedOwner);
+    auto actualCamera = makeOccHandle<Graphic3d_Camera>();
+    actualCamera->Copy(view->Camera());
+    QVERIFY(!sameCamera(initialCamera, actualCamera));
+
+    // Compare the final pose with the same OCCT operations applied directly.
+    // Rendering coalescence must not discard pan deltas or rotation/zoom input.
+    view->Camera()->Copy(initialCamera);
+    view->SetImmediateUpdate(false);
+    for (int i = 1; i <= moves; ++i) {
+        if (action == "rotate") {
+            if (i == 1)
+                view->StartRotation(position(i).x(), position(i).y());
+            else
+                view->Rotation(position(i).x(), position(i).y());
+        }
+        else if (action == "pan") {
+            view->Pan(3, -2);
+        }
+        else if (i == 1) {
+            view->StartZoomAtPoint(position(i).x(), position(i).y());
+        }
+        else {
+            view->Zoom(-position(i - 1).y(), 0, -position(i).y(), 0);
+        }
+    }
+    view->Redraw();
+    QVERIFY(sameCamera(view->Camera(), actualCamera));
+    view->SetImmediateUpdate(immediate);
+#else
+    QSKIP("Actual frame-entry statistics require OCCT 7.6 or newer");
+#endif
+}
+
+void TestViewNavigation::navigationExplicitRedraws_test()
+{
+#if OCC_VERSION_HEX >= 0x070600
+    NavigationFixture fixture;
+    fixture.controller->setNavigationStyle(View3dNavigationStyle::Mayo);
+    auto view = fixture.guiDocument->v3dView();
+    auto counter = makeOccHandle<FrameCounter>();
+    OpenGlUtils::glContext(view)->SetFrameStats(counter);
+
+    // Reproduce the old two-render path using the actual OCCT library. Merely
+    // counting widget requests would miss the first render inside Pan().
+    view->SetImmediateUpdate(true);
+    view->Pan(1, 1);
+    QCOMPARE(counter->fullRedraws, 1);
+    fixture.inputView->redraw();
+    QCOMPARE(counter->fullRedraws, 2);
+
+    counter->fullRedraws = 0;
+    fixture.controller->zoomIn();
+    QCOMPARE(counter->fullRedraws, 1);
+    fixture.controller->zoomOut();
+    QCOMPARE(counter->fullRedraws, 2);
+    fixture.controller->turn(V3d_Z, 15 * Quantity_Degree);
+    QCOMPARE(counter->fullRedraws, 3);
+    QCOMPARE(view->SetImmediateUpdate(false), true);
+
+    // Instant zoom and rectangle zoom must explicitly redraw even when their
+    // caller already disabled immediate updates. The prior policy stays off.
+    QKeyEvent spacePress(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier);
+    QCoreApplication::sendEvent(fixture.inputView.get(), &spacePress);
+    QCOMPARE(counter->fullRedraws, 4);
+    QKeyEvent spaceRelease(QEvent::KeyRelease, Qt::Key_Space, Qt::NoModifier);
+    QCoreApplication::sendEvent(fixture.inputView.get(), &spaceRelease);
+    QCOMPARE(counter->fullRedraws, 5);
+    QKeyEvent controlPress(QEvent::KeyPress, Qt::Key_Control, Qt::ControlModifier);
+    QCoreApplication::sendEvent(fixture.inputView.get(), &controlPress);
+    fixture.sendMouse(QEvent::MouseButtonPress, {200, 150}, Qt::LeftButton, Qt::LeftButton);
+    fixture.sendMouse(QEvent::MouseMove, {210, 160}, Qt::NoButton, Qt::LeftButton);
+    fixture.sendMouse(QEvent::MouseMove, {400, 300}, Qt::NoButton, Qt::LeftButton);
+    fixture.sendMouse(QEvent::MouseButtonRelease, {400, 300}, Qt::LeftButton);
+    QCOMPARE(counter->fullRedraws, 6);
+    QCOMPARE(view->SetImmediateUpdate(false), false);
+#else
+    QSKIP("Actual frame-entry statistics require OCCT 7.6 or newer");
+#endif
+}
+
+void TestViewNavigation::navigationComputedPresentation_test()
+{
+#if OCC_VERSION_HEX >= 0x070800
+    NavigationFixture fixture(false);
+    fixture.controller->setNavigationStyle(View3dNavigationStyle::Mayo);
+    auto view = fixture.guiDocument->v3dView();
+    auto scene = fixture.guiDocument->graphicsScene();
+    const TopoDS_Shape shape = BRepPrimAPI_MakeBox(10, 15, 20);
+    BRepMesh_IncrementalMesh mesh(shape, .1);
+    auto object = makeOccHandle<HlrShape>(shape);
+    object->SetDisplayMode(AIS_WireFrame);
+    object->Attributes()->SetTypeOfHLR(Prs3d_TOH_PolyAlgo);
+    scene->addObject(object);
+    view->SetComputedMode(true);
+    view->FitAll();
+    view->Update();
+    QVERIFY(object->computations > 0);
+    const gp_Dir initialDirection = object->lastDirection;
+    fixture.inputView->deferredRedraw = true;
+    const int framesBeforeShow = fixture.inputView->renderedFrames;
+    fixture.inputView->show();
+    QTRY_VERIFY(fixture.inputView->renderedFrames > framesBeforeShow);
+    QCoreApplication::processEvents();
+    const int computationsBefore = object->computations;
+    const int framesBefore = fixture.inputView->renderedFrames;
+    auto counter = makeOccHandle<FrameCounter>();
+    OpenGlUtils::glContext(view)->SetFrameStats(counter);
+
+    fixture.sendMouse(QEvent::MouseButtonPress, {250, 190}, Qt::LeftButton, Qt::LeftButton);
+    for (int i = 0; i < 8; ++i)
+        fixture.sendMouse(QEvent::MouseMove, {250 + 10 * i, 190 + 5 * i}, Qt::NoButton, Qt::LeftButton);
+    fixture.sendMouse(QEvent::MouseButtonRelease, {320, 225}, Qt::LeftButton);
+    QCOMPARE(counter->fullRedraws, 0);
+    QCOMPARE(object->computations, computationsBefore);
+    QTRY_VERIFY(fixture.inputView->renderedFrames > framesBefore);
+    QCOMPARE(counter->fullRedraws, 1);
+    QCOMPARE(object->computations, computationsBefore + 1);
+    QVERIFY(!object->lastDirection.IsEqual(initialDirection, 1.e-9));
+    QVERIFY(object->lastDirection.IsEqual(view->Camera()->Direction(), 1.e-9));
+    QVERIFY(view->ComputedMode());
+
+    // A normal refresh at rest must not redo the HLR computation. The pixels
+    // must match an explicit OCCT Update() reference at the identical camera.
+    const int framesAtRest = fixture.inputView->renderedFrames;
+    fixture.inputView->redraw();
+    QTRY_VERIFY(fixture.inputView->renderedFrames > framesAtRest);
+    QCOMPARE(object->computations, computationsBefore + 1);
+    Image_PixMap actualImage;
+    Image_PixMap referenceImage;
+    QVERIFY(view->ToPixMap(actualImage, 640, 480));
+    view->Update();
+    QVERIFY(view->ToPixMap(referenceImage, 640, 480));
+    QCOMPARE(int(actualImage.Format()), int(referenceImage.Format()));
+    QCOMPARE(actualImage.SizeX(), referenceImage.SizeX());
+    QCOMPARE(actualImage.SizeY(), referenceImage.SizeY());
+    const size_t rowBytes = actualImage.SizeX() * actualImage.SizePixelBytes();
+    for (size_t row = 0; row < actualImage.SizeY(); ++row)
+        QVERIFY(std::memcmp(actualImage.Row(row), referenceImage.Row(row), rowBytes) == 0);
+#else
+    QSKIP("HLR camera callback instrumentation requires OCCT 7.8 or newer");
+#endif
 }
 
 } // namespace Mayo

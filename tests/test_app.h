@@ -47,6 +47,15 @@ private slots:
     void PreviewCache_roundTrip_test();
     void PreviewCache_invalidPayload_test();
     void PreviewCache_cancel_test();
+    void PreviewCache_streamingColdWarm_test();
+    void PreviewCache_streamingConcurrentProducers_test();
+    void PreviewCache_streamingLargeAssembly_test();
+    void PreviewCache_streamingSourceChange_test();
+    void PreviewCache_streamingCancelAndAbandon_test();
+    void PreviewCache_streamingLimits_test();
+    void PreviewCache_streamingLimits_test_data();
+    void PreviewCache_legacyRead_test();
+    void AppModule_messageLifetime_test();
 
     void DocumentFilesWatcher_test();
 

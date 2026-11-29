@@ -147,12 +147,42 @@ public:
         event["type"] = type == MessageType::Warning ? "warning" : "info";
         event["message"] = QString::fromUtf8(message.data(), int(message.size()));
         this->write(std::move(event));
-        AppModule::get()->emitMessage(type, message);
+        // Product profiling can produce thousands of records in a large
+        // assembly. Keep these in the live log without queuing a GUI status
+        // update for each record; skips and fallback warnings remain visible.
+        const bool productProfile = message.find("[STEP product ") == 0
+                || message.find("[STEP assembly timing]") == 0;
+        if (!productProfile || type != MessageType::Info)
+            AppModule::get()->emitMessage(type, message);
+    }
+
+    void emitCache(const char* phase, const PreviewCache::Diagnostic& diagnostic)
+    {
+        QJsonObject event;
+        event["event"] = "cache_diagnostic";
+        event["phase"] = QLatin1String(phase);
+        event["code"] = diagnostic.code;
+        event["reason"] = diagnostic.reason;
+        event["bytes"] = double(diagnostic.bytes);
+        event["limit_bytes"] = double(diagnostic.limitBytes);
+        event["product_id"] = double(diagnostic.productId);
+        event["temporary_preview_only"] = true;
+        const bool warning = diagnostic.kind == PreviewCache::Diagnostic::Kind::Failed;
+        event["type"] = warning ? "warning" : "info";
+        this->write(std::move(event));
+        const std::string message = "[Preview cache] " + diagnostic.code.toStdString()
+                + ": " + diagnostic.reason.toStdString();
+        // Optional-cache failure falls back to normal importing. Record its
+        // severity above without opening the application's modal warning box.
+        AppModule::get()->emitInfo(message);
     }
 
 private:
     void write(QJsonObject event)
     {
+        // Import diagnostics and the independent cache writer can arrive on
+        // different workers. All synchronous file access is serialized here.
+        std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_file.isOpen())
             return;
         event["elapsed_ms"] = elapsedMs(m_start);
@@ -167,6 +197,7 @@ private:
 
     QFile m_file;
     Clock::time_point m_start;
+    std::mutex m_mutex;
 };
 
 // The registry is UI-thread only. No worker ever looks up a document in Application
@@ -189,7 +220,7 @@ QByteArray parameterFingerprint(
     QByteArray bytes;
     QDataStream out(&bytes, QIODevice::WriteOnly);
     out.setVersion(QDataStream::Qt_5_12);
-    out << QStringLiteral("Mayo-progressive-preview-1") << QStringLiteral(OCC_VERSION_COMPLETE)
+    out << QStringLiteral("Mayo-progressive-preview-2") << QStringLiteral(OCC_VERSION_COMPLETE)
         << QString::fromUtf8(strVersion) << QString::fromUtf8(strVersionCommitId)
         << qint32(params.format) << qint32(meshing.quality) << expandCompounds;
     out << meshing.customChordalDeflection.value() << meshing.customAngularDeflection.value()
@@ -224,24 +255,38 @@ QByteArray parameterFingerprint(
 // must never reuse an earlier preview. External-document markers conservatively
 // disable cache admission even if a reader failed to resolve such a reference.
 QString sourceFingerprint(const FilePath& path, const QByteArray& parameters,
-                          const std::function<bool()>& canceled)
+                          const std::function<bool()>& canceled,
+                          const std::function<void(const QString&, const QString&)>& report = {})
 {
     QFile file(filepathTo<QString>(path));
-    if (!file.open(QIODevice::ReadOnly))
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (report)
+            report(QStringLiteral("source-open-failed"), file.errorString());
         return {};
+    }
     QCryptographicHash hash(QCryptographicHash::Sha256);
     hash.addData(parameters);
     QByteArray tail;
     while (!file.atEnd()) {
-        if (canceled())
+        if (canceled()) {
+            if (report)
+                report(QStringLiteral("canceled"), QStringLiteral("Source content validation was canceled"));
             return {};
+        }
         const QByteArray chunk = file.read(1024 * 1024);
-        if (chunk.isEmpty() && file.error() != QFileDevice::NoError)
+        if (chunk.isEmpty() && file.error() != QFileDevice::NoError) {
+            if (report)
+                report(QStringLiteral("source-read-failed"), file.errorString());
             return {};
+        }
         const QByteArray scan = (tail + chunk).toUpper();
         if (scan.contains("DOCUMENT_FILE") || scan.contains("EXTERNAL_SOURCE")
-                || scan.contains("EXTERNALLY_DEFINED"))
+                || scan.contains("EXTERNALLY_DEFINED")) {
+            if (report)
+                report(QStringLiteral("external-reference-marker"),
+                       QStringLiteral("The source declares external data; a key for this file alone cannot validate the preview"));
             return {};
+        }
         tail = chunk.right(64);
         hash.addData(chunk);
     }
@@ -268,11 +313,18 @@ struct LoadingSession {
     bool success = false;
     bool cacheHit = false;
     bool cacheSaved = false;
+    bool cacheEnabled = false;
+    bool sourceSelfContained = false;
+    QString cacheReadCode;
+    QString cacheWriteCode;
+    PreviewCache::Statistics cacheReadStatistics;
+    PreviewCache::Statistics cacheWriteStatistics;
     NCollection_Sequence<TDF_Label> entities;
     Bnd_Box bounds;
     bool boundsReady = false;
     std::array<double, 4> stageMs{};
     double sourceHashMs = 0.;
+    double sourceRevalidationMs = 0.;
     double cacheReadMs = 0.;
     double cacheWriteMs = 0.;
     double queueWaitMs = 0.;
@@ -423,6 +475,14 @@ public:
                             && m_session->geometryCompleteMs.load() < 0.;
                     m_session->acknowledgeFirstFrame();
                 }
+                // A previously rendered preview is not evidence that the
+                // complete model has been drawn. Keep this boundary separate
+                // from the existing all-work-ready timestamp for comparisons.
+                if (m_finalFrameMs < 0. && m_presentationCompleteAt >= 0.
+                        && m_viewWidget && m_viewWidget->isVisible()
+                        && (m_guiDoc->finalMappedCount() > 0
+                            || !m_guiDoc->graphicsBoundingBox().IsVoid()))
+                    m_finalFrameMs = elapsedMs(m_session->start);
             }));
             break;
         }
@@ -469,16 +529,57 @@ public:
         m_taskId = context->taskMgr()->newTask([=](TaskProgress* progress) {
             const auto canceled = [=] { return session->canceled.load() || progress->isAbortRequested(); };
             LoadingDiagnostics diagnostics(diagnosticLog, path, session->start);
-            std::vector<PreviewPtr> cacheContents;
-            std::size_t cacheBytes = 0;
-            bool cacheAdmissible = cacheEnabled;
+            std::unique_ptr<PreviewCache::Writer> cacheWriter;
+            std::mutex cacheWriterMutex;
+            bool cacheWriterUnavailable = false;
             QString cacheKey;
             bool selfContained = false;
+            session->cacheEnabled = cacheEnabled;
+            const auto cacheDiagnostic = [session, &diagnostics](const char* phase, const PreviewCache::Diagnostic& diagnostic) {
+                {
+                    std::lock_guard<std::mutex> lock(session->mutex);
+                    if (std::string_view(phase) == "read")
+                        session->cacheReadCode = diagnostic.code;
+                    else
+                        session->cacheWriteCode = diagnostic.code;
+                }
+                diagnostics.emitCache(phase, diagnostic);
+            };
+            const auto cachePacket = [&](const PreviewPtr& packet, PreviewCache::ContentKind kind) {
+                if (!cacheEnabled || session->cacheHit || cacheKey.isEmpty())
+                    return;
+                PreviewCache::Writer* writer = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(cacheWriterMutex);
+                    if (cacheWriterUnavailable)
+                        return;
+                    if (!cacheWriter) {
+                        try {
+                            cacheWriter = PreviewCache().createWriter(cacheKey, kind, canceled,
+                                [cacheDiagnostic](const PreviewCache::Diagnostic& diagnostic) { cacheDiagnostic("write", diagnostic); });
+                        }
+                        catch (const std::exception& error) {
+                            cacheWriterUnavailable = true;
+                            cacheDiagnostic("write", {PreviewCache::Diagnostic::Kind::Failed,
+                                QStringLiteral("writer-start-failed"), QString::fromUtf8(error.what())});
+                            return;
+                        }
+                    }
+                    writer = cacheWriter.get();
+                }
+                // Failure is optional-cache failure, never a CAD import abort.
+                // Only immutable detached packets enter this bounded queue.
+                writer->append(packet);
+            };
             try {
                 if (cacheEnabled) {
                     progress->setStep("Checking preview cache");
                     const auto start = Clock::now();
-                    cacheKey = sourceFingerprint(path, fingerprintParameters, canceled);
+                    cacheKey = sourceFingerprint(path, fingerprintParameters, canceled,
+                        [&](const QString& code, const QString& reason) {
+                            session->cacheReadCode = code;
+                            cacheDiagnostic("source-check", {PreviewCache::Diagnostic::Kind::Skipped, code, reason});
+                        });
                     session->sourceHashMs = elapsedMs(start);
                     const auto readStart = Clock::now();
                     if (!cacheKey.isEmpty()) {
@@ -490,9 +591,16 @@ public:
                                 session->triangles += p->triangleCount;
                                 session->instances += p->instances.size();
                                 return true;
-                            }, canceled);
+                            }, canceled,
+                            [&](const PreviewCache::Diagnostic& diagnostic) { cacheDiagnostic("read", diagnostic); },
+                            &session->cacheReadStatistics);
                     }
                     session->cacheReadMs = elapsedMs(readStart);
+                }
+                else {
+                    session->cacheReadCode = QStringLiteral("disabled");
+                    cacheDiagnostic("admission", {PreviewCache::Diagnostic::Kind::Skipped,
+                        QStringLiteral("disabled"), QStringLiteral("Preview caching is disabled for this import or file format")});
                 }
                 if (!canceled()) {
                     // Scope the pool inside the import: on every failure path it
@@ -500,7 +608,7 @@ public:
                     std::unique_ptr<PreviewMeshPipeline> meshPipeline;
                     std::uint64_t nextPreviewId = 0;
                     bool firstPartialFrame = false;
-                    const auto publishConverted = [=](MeshPreview&& preview,
+                    const auto publishConverted = [&](MeshPreview&& preview,
                             const PreviewMeshPipeline::IsCanceled& meshCanceled) {
                         if (meshCanceled())
                             return false;
@@ -513,7 +621,10 @@ public:
                             session->instances += preview.instances.size();
                         }
                         auto packet = std::make_shared<const MeshPreview>(std::move(preview));
-                        return session->enqueue(std::move(packet), progress, meshCanceled);
+                        if (!session->enqueue(packet, progress, meshCanceled))
+                            return false;
+                        cachePacket(packet, PreviewCache::ContentKind::ConversionPreview);
+                        return true;
                     };
                     const auto finishPreviewWork = [&] {
                         if (!meshPipeline)
@@ -592,6 +703,16 @@ public:
                                 return;
                             }
                             selfContained = reader.isSelfContained();
+                            session->sourceSelfContained = selfContained;
+                            if (cacheEnabled && !selfContained) {
+                                cacheWriterUnavailable = true; // Preview workers have joined above.
+                                const QString reason = QStringLiteral("The STEP reader resolved external document dependencies; this source-file key cannot validate them");
+                                if (cacheWriter)
+                                    cacheWriter->discard(QStringLiteral("external-dependencies"), reason);
+                                else
+                                    cacheDiagnostic("admission", {PreviewCache::Diagnostic::Kind::Skipped,
+                                        QStringLiteral("external-dependencies"), reason});
+                            }
                             Bnd_Box bounds;
                             for (const TDF_Label& label : labels) {
                                 if (XCaf::isShape(label))
@@ -613,54 +734,25 @@ public:
                                 session->finalMeshMs += elapsedMs(start);
                                 return result;
                             };
-                            if (session->cacheHit
-                                    || (previewedDuringConversion && (!cacheAdmissible || cacheKey.isEmpty()))) {
+                            if (session->cacheHit || previewedDuringConversion) {
                                 if (computeFinal() == ProgressiveMesh::Result::Aborted)
                                     session->cancel();
                                 return;
                             }
                             const auto publish = [&](MeshPreview&& preview) {
                                 preview.rootBounds = session->bounds;
-                                if (!previewedDuringConversion) {
-                                    preview.productId = ++session->products;
-                                    session->triangles += preview.triangleCount;
-                                    session->instances += preview.instances.size();
-                                }
+                                preview.productId = ++session->products;
+                                session->triangles += preview.triangleCount;
+                                session->instances += preview.instances.size();
                                 auto packet = std::make_shared<const MeshPreview>(std::move(preview));
-                                if (cacheAdmissible && !cacheKey.isEmpty()) {
-                                    cacheBytes += packet->estimatedBytes;
-                                    if (cacheBytes <= std::size_t(PreviewCache::MaxFileBytes))
-                                        cacheContents.push_back(packet);
-                                    else {
-                                        cacheAdmissible = false;
-                                        cacheContents.clear();
-                                    }
-                                }
-                                // Early conversion snapshots are already visible. Build
-                                // styled final-quality cache data without displaying a
-                                // second copy of every occurrence in the current session.
-                                if (previewedDuringConversion)
-                                    return !canceled();
+                                cachePacket(packet, PreviewCache::ContentKind::FinalSnapshot);
                                 return session->enqueue(std::move(packet), progress);
                             };
-                            // Conversion previews already keep the view populated. Mesh
-                            // the complete source once at the requested final quality,
-                            // then copy its existing meshes for the reusable cache. Do
-                            // not start a separate mesher for each cached product.
-                            auto result = ProgressiveMesh::Result::Completed;
-                            if (previewedDuringConversion) {
-                                result = computeFinal();
-                                if (result == ProgressiveMesh::Result::Completed) {
-                                    const auto snapshotStart = Clock::now();
-                                    // Final meshing has consumed this progress portion;
-                                    // cache extraction must not advance it a second time.
-                                    result = ProgressiveMesh::snapshotMeshed(label, nullptr, publish, canceled);
-                                    session->cacheSnapshotMs += elapsedMs(snapshotStart);
-                                }
-                            }
-                            else {
-                                result = ProgressiveMesh::compute(label, meshing, subProgress, publish, canceled);
-                            }
+                            // With no safe conversion-preview plan, these snapshots
+                            // are required for the initial display anyway. Reuse them
+                            // for the cache. Successful conversion previews above are
+                            // already being cached, so they need no final-quality copy.
+                            const auto result = ProgressiveMesh::compute(label, meshing, subProgress, publish, canceled);
                             if (result == ProgressiveMesh::Result::Aborted)
                                 session->cancel();
                         })
@@ -683,26 +775,34 @@ public:
                     session->documentReadyMs = elapsedMs(session->start);
                     session->documentReady.store(true);
                 }
-                if (session->success && selfContained && cacheAdmissible && !session->cacheHit
-                        && !cacheKey.isEmpty() && !cacheContents.empty() && !canceled()) {
+                if (session->success && selfContained && cacheWriter && !cacheWriter->hasFailed()
+                        && !canceled()) {
                     progress->setStep("Saving reusable preview");
-                    const auto writeStart = Clock::now();
                     try {
                         // A source edited during import must not populate an old key.
-                        if (cacheKey == sourceFingerprint(path, fingerprintParameters, canceled))
-                            session->cacheSaved = PreviewCache().save(cacheKey, cacheContents, canceled);
+                        const auto validationStart = Clock::now();
+                        const QString verifiedKey = sourceFingerprint(path, fingerprintParameters, canceled,
+                            [&](const QString& code, const QString& reason) {
+                                cacheDiagnostic("source-revalidation", {PreviewCache::Diagnostic::Kind::Skipped, code, reason});
+                            });
+                        session->sourceRevalidationMs = elapsedMs(validationStart);
+                        if (canceled())
+                            cacheWriter->discard(QStringLiteral("canceled"), QStringLiteral("Cache commit was canceled during source revalidation"));
+                        else if (verifiedKey.isEmpty())
+                            cacheWriter->discard(QStringLiteral("source-revalidation-failed"), QStringLiteral("The complete source could not be revalidated before cache commit"));
+                        else
+                            session->cacheSaved = cacheWriter->finish(verifiedKey);
                     }
                     catch (const Standard_Failure& err) {
-                        AppModule::get()->emitWarning(err.GetMessageString()
-                            ? err.GetMessageString() : "Could not save the optional preview cache");
+                        cacheWriter->discard(QStringLiteral("commit-error"),
+                            QString::fromUtf8(err.GetMessageString() ? err.GetMessageString() : "Could not commit the optional preview cache"));
                     }
                     catch (const std::exception& err) {
-                        AppModule::get()->emitWarning(err.what());
+                        cacheWriter->discard(QStringLiteral("commit-error"), QString::fromUtf8(err.what()));
                     }
                     catch (...) {
-                        AppModule::get()->emitWarning("Could not save the optional preview cache");
+                        cacheWriter->discard(QStringLiteral("commit-error"), QStringLiteral("Could not commit the optional preview cache"));
                     }
-                    session->cacheWriteMs = elapsedMs(writeStart);
                 }
             }
             catch (const Standard_Failure& err) {
@@ -720,6 +820,23 @@ public:
             if (canceled()) {
                 session->cancel();
                 session->success = false;
+            }
+            if (cacheWriter) {
+                if (!session->cacheSaved) {
+                    cacheWriter->discard(canceled() ? QStringLiteral("canceled") : QStringLiteral("import-not-committed"),
+                        QStringLiteral("The import did not satisfy all cache commit conditions; the temporary file is discarded"));
+                }
+                session->cacheWriteStatistics = cacheWriter->statistics();
+                session->cacheWriteMs = session->cacheWriteStatistics.writeMs;
+                cacheWriter.reset(); // Join before the result-statistics handoff below.
+            }
+            else if (session->cacheHit) {
+                session->cacheWriteCode = QStringLiteral("not-required-cache-hit");
+            }
+            else if (cacheEnabled && !cacheKey.isEmpty() && session->cacheWriteCode.isEmpty()) {
+                cacheDiagnostic("admission", {PreviewCache::Diagnostic::Kind::Skipped,
+                    session->success ? QStringLiteral("empty-preview") : QStringLiteral("import-failed"),
+                    QStringLiteral("No cache writer was committed because no reusable preview was produced or the import failed")});
             }
             session->workerMs = elapsedMs(session->start);
             // Release/acquire handoff: after this store, the worker no longer accesses
@@ -875,8 +992,15 @@ private:
             if (hierarchyPending)
                 return;
 
-            if (m_presentationCompleteAt < 0.)
+            if (m_presentationCompleteAt < 0.) {
                 m_presentationCompleteAt = elapsedMs(m_session->start);
+                if (workerDone && m_readyAt < 0.)
+                    m_readyAt = m_presentationCompleteAt;
+                // Set the observation boundary before redraw: the native
+                // widget completes it synchronously, whereas QOpenGLWidget
+                // schedules a paint. Cache I/O may still be finishing.
+                m_guiDoc->graphicsScene()->redraw();
+            }
             // Keep the existing cancellation/close ownership until the task
             // has stopped. Cache I/O now overlaps final presentation, but any
             // remaining cache work is still included in the real ready time.
@@ -885,11 +1009,10 @@ private:
 
             if (m_readyAt < 0.) {
                 m_readyAt = elapsedMs(m_session->start);
-                // Allow the scheduled paint event to report an actual rendered frame.
-                m_guiDoc->graphicsScene()->redraw();
+                // Allow the scheduled final paint to report its own boundary.
                 return;
             }
-            if (m_firstFrameMs >= 0. || !m_viewWidget || !m_viewWidget->isVisible()
+            if (m_finalFrameMs >= 0. || !m_viewWidget || !m_viewWidget->isVisible()
                     || elapsedMs(m_session->start) - m_readyAt > 1000.)
                 this->finish(true);
         }
@@ -905,11 +1028,47 @@ private:
         json["progressive"] = m_progressive;
         json["preview_cache_hit"] = m_session->cacheHit;
         json["preview_cache_saved"] = m_session->cacheSaved;
+        json["cache_enabled"] = m_session->cacheEnabled;
+        json["cache_format_version"] = PreviewCache::FormatVersion;
+        json["cache_temporary_preview_only"] = true;
+        json["cache_source_self_contained"] = m_session->sourceSelfContained;
+        json["cache_read_code"] = m_session->cacheReadCode;
+        json["cache_write_code"] = m_session->cacheWriteCode;
+        const auto& cacheReadStats = m_session->cacheReadStatistics;
+        const auto& cacheWriteStats = m_session->cacheWriteStatistics;
+        const auto& cachedStats = m_session->cacheHit ? cacheReadStats : cacheWriteStats;
+        const bool cacheAvailable = m_session->cacheHit || m_session->cacheSaved;
+        json["cache_content_kind"] = cacheAvailable
+                ? QString::fromLatin1(PreviewCache::contentKindName(cachedStats.contentKind)) : QStringLiteral("none");
+        // These counts describe only the temporary display data. They must not
+        // be confused with the exact XDE occurrences mapped after normal import.
+        json["cached_preview_products"] = cacheAvailable ? double(cachedStats.products) : 0.;
+        json["cached_preview_instances"] = cacheAvailable ? double(cachedStats.instances) : 0.;
+        json["cached_preview_triangles"] = cacheAvailable ? double(cachedStats.triangles) : 0.;
+        json["cache_file_bytes"] = cacheAvailable ? double(cachedStats.fileBytes) : 0.;
+        json["cache_decoded_bytes"] = cacheAvailable ? double(cachedStats.decodedBytes) : 0.;
+        json["cache_processed_products"] = double(cacheWriteStats.products);
+        json["cache_processed_instances"] = double(cacheWriteStats.instances);
+        json["cache_processed_triangles"] = double(cacheWriteStats.triangles);
+        json["cache_written_bytes"] = double(cacheWriteStats.fileBytes);
+        json["cache_file_limit_bytes"] = double(PreviewCache::MaxFileBytes);
+        json["cache_decoded_limit_bytes"] = double(PreviewCache::MaxDecodedBytes);
+        json["cache_queue_limit_bytes"] = double(PreviewCache::MaxQueuedBytes);
+        json["cache_packet_limit_bytes"] = double(PreviewCache::MaxPacketBytes);
+        json["cache_peak_queued_bytes"] = double(cacheWriteStats.peakQueuedBytes);
+        json["cache_peak_packet_bytes"] = double(cacheWriteStats.peakPacketBytes);
+        json["cache_queue_wait_ms"] = cacheWriteStats.queueWaitMs;
+        json["cache_writer_lifetime_ms"] = cacheWriteStats.writerLifetimeMs;
+        json["cache_checksum_ms"] = cacheReadStats.checksumMs;
+        json["cache_validation_ms"] = cacheReadStats.validationMs;
+        json["cache_decode_ms"] = cacheReadStats.decodeMs;
+        json["cache_publish_ms"] = cacheReadStats.publishMs;
         json["read_ms"] = m_session->stageMs[0];
         json["transfer_ms"] = m_session->stageMs[1];
         json["mesh_ms"] = m_session->stageMs[2];
         json["mesh_preview_prepare_ms"] = m_session->stageMs[2];
         json["source_hash_ms"] = m_session->sourceHashMs;
+        json["source_revalidation_ms"] = m_session->sourceRevalidationMs;
         json["cache_read_ms"] = m_session->cacheReadMs;
         json["cache_write_ms"] = m_session->cacheWriteMs;
         json["preview_queue_wait_ms"] = m_session->queueWaitMs;
@@ -945,6 +1104,11 @@ private:
         json["progressive_redraws"] = double(m_guiDoc->progressiveRedrawCount());
         json["final_progressive_redraws"] = double(m_guiDoc->progressiveFinalRedrawCount());
         json["first_frame_ms"] = m_firstFrameMs >= 0. ? QJsonValue(m_firstFrameMs) : QJsonValue(QJsonValue::Null);
+        json["final_frame_ms"] = m_finalFrameMs >= 0. ? QJsonValue(m_finalFrameMs) : QJsonValue(QJsonValue::Null);
+        json["final_frame_status"] = m_finalFrameMs >= 0. ? "observed"
+                : (!m_viewWidget || !m_viewWidget->isVisible() ? "not-visible" : "not-observed");
+        json["full_frame_ready_ms"] = m_finalFrameMs >= 0. && m_readyAt >= 0.
+                ? QJsonValue(std::max(m_finalFrameMs, m_readyAt)) : QJsonValue(QJsonValue::Null);
         json["preview_before_worker_complete"] = m_previewBeforeWorkerDone;
         json["ready_ms"] = m_readyAt >= 0. ? QJsonValue(m_readyAt) : QJsonValue(QJsonValue::Null);
         json["presentation_cpu_ms"] = m_presentationCpuMs;
@@ -1012,6 +1176,7 @@ private:
     bool m_firstFrameBeforeGeometryComplete = false;
     std::size_t m_geometryCompletedAtFirstFrame = 0;
     double m_firstFrameMs = -1.;
+    double m_finalFrameMs = -1.;
     double m_exactPublicationAt = -1.;
     double m_presentationCompleteAt = -1.;
     double m_readyAt = -1.;

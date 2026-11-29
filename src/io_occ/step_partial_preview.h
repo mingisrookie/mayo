@@ -8,6 +8,7 @@
 #include "../base/io_reader.h"
 #include <TDocStd_Document.hxx>
 #include <string>
+#include <vector>
 
 class STEPCAFControl_Reader;
 
@@ -29,6 +30,32 @@ struct StepPartialPreviewDiagnostic {
 using StepPartialPreviewDiagnosticCallback =
         std::function<void(const StepPartialPreviewDiagnostic&)>;
 
+struct StepProductOperationTiming {
+    std::string progressScope;
+    // Wall time between progress notifications, attributed to the latest named
+    // OCCT scope. This is not an exclusive C++ function profiler.
+    double elapsedMs = 0;
+};
+
+struct StepProductTiming {
+    enum class Event { Started, Completed };
+    Event event = Event::Started;
+    int entityId = 0;
+    int modelIndex = 0;
+    std::size_t ordinal = 0;
+    std::size_t totalProducts = 0;
+    std::size_t instances = 0;
+    bool transferSucceeded = false;
+    bool hasShape = false;
+    bool canceled = false;
+    double transferMs = 0;
+    double copyMs = 0;
+    double publishMs = 0;
+    std::vector<StepProductOperationTiming> operations;
+};
+
+using StepProductTimingCallback = std::function<void(const StepProductTiming&)>;
+
 // Converts the distinct leaf products of a supported STEP assembly in the
 // reader's existing transfer process. The subsequent ordinary XDE transfer
 // reuses these bindings. Unsupported is returned before changing any binding.
@@ -41,6 +68,7 @@ StepPartialPreviewResult stepPartialPreview(
         TaskProgress* progress,
         const Reader::PartialShapeCallback& publish,
         const Reader::GeometryProgressCallback& geometryProgress = {},
-        const StepPartialPreviewDiagnosticCallback& diagnostic = {});
+        const StepPartialPreviewDiagnosticCallback& diagnostic = {},
+        const StepProductTimingCallback& productTiming = {});
 
 } // namespace Mayo::IO::Private

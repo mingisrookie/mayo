@@ -33,6 +33,7 @@
 #include <QtCore/QFile>
 #include <QtCore/QTemporaryDir>
 
+#include <atomic>
 #include <cmath>
 #include <vector>
 
@@ -592,7 +593,8 @@ void TestApp::PreviewCache_invalidPayload_test()
     // Preserve the checksum while making the final product's last triangle
     // invalid. A one-pass publish-as-you-decode loader would leak product #1.
     QByteArray invalid = valid;
-    const int lastTriangle = invalid.size() - 12;
+    constexpr int footerBytes = 5; // Version 2 product count and preview kind.
+    const int lastTriangle = invalid.size() - footerBytes - 12;
     invalid.replace(lastTriangle, 4, QByteArray(4, char(0)));
     constexpr int headerBytes = 52;
     invalid.replace(20, 32, QCryptographicHash::hash(invalid.mid(headerBytes), QCryptographicHash::Sha256));
@@ -623,7 +625,7 @@ void TestApp::PreviewCache_cancel_test()
     QVERIFY(directory.isValid());
     const PreviewCache cache(directory.path());
     const QString key(64, QLatin1Char('c'));
-    int checks = 0;
+    std::atomic<int> checks{0};
     QVERIFY(!cache.save(key, previews, [&] { return ++checks > 4; }));
     QVERIFY(QDir(directory.path()).entryList({ QStringLiteral("*.mpreview") }, QDir::Files).isEmpty());
 

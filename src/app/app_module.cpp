@@ -254,15 +254,16 @@ const IO::ParametersProvider* AppModule::ioParametersProvider() const
 
 void AppModule::emitMessage(MessageType msgType, std::string_view text)
 {
-    const std::string stext{text};
-    const Messenger::Message* msg = nullptr;
+    // Another worker may append (and reallocate) the log, or a direct slot may
+    // clear it. Own the emitted value independently of that mutable vector.
+    // Signal::connectSlot copies reference arguments into its queued functor.
+    const Messenger::Message msg{msgType, std::string{text}};
     {
         [[maybe_unused]] std::scoped_lock lock(d->m_mutexMessageLog);
-        d->m_messageLog.push_back({ msgType, stext });
-        msg = &d->m_messageLog.back();
+        d->m_messageLog.push_back(msg);
     }
 
-    this->signalMessage.send(*msg);
+    this->signalMessage.send(msg);
 }
 
 void AppModule::clearMessageLog()

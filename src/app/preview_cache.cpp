@@ -30,17 +30,24 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <limits>
+#include <mutex>
 #include <new>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
 namespace Mayo {
 namespace {
 
-constexpr char CacheMagic[] = "MAYOPRV1";
-constexpr quint32 CacheVersion = 1;
+constexpr char CacheMagic[] = "MAYOPRV2";
+constexpr char LegacyCacheMagic[] = "MAYOPRV1";
+constexpr quint32 CacheVersion = PreviewCache::FormatVersion;
 constexpr int HeaderBytes = 8 + 4 + 8 + 32;
+constexpr int FooterBytes = 4 + 1; // product count and temporary-preview content kind
 constexpr quint32 MaxProductCount = 100000;
 constexpr quint32 MaxFaceCount = 1000000;
 constexpr quint32 MaxElementCount = 8000000;
@@ -49,6 +56,27 @@ constexpr char CacheExtension[] = ".mpreview";
 
 using PreviewPtr = PreviewCache::PreviewPtr;
 using OptionalColor = std::optional<Quantity_ColorRGBA>;
+using Clock = std::chrono::steady_clock;
+
+double elapsedMs(Clock::time_point start)
+{
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+void reportDiagnostic(const PreviewCache::ReportDiagnostic& report, PreviewCache::Diagnostic::Kind kind,
+                      const QString& code, const QString& reason, quint64 bytes = 0,
+                      quint64 limit = 0, quint64 productId = 0)
+{
+    if (report) {
+        // Diagnostics are optional too; a logging failure must not turn a
+        // reusable display cache into a failed CAD import or terminate its thread.
+        try {
+            report({kind, code, reason, bytes, limit, productId});
+        }
+        catch (...) {
+        }
+    }
+}
 
 struct ShapeHasher {
     std::size_t operator()(const TopoDS_Shape& shape) const { return BRepUtils::hashCode(shape); }
@@ -94,16 +122,27 @@ bool finiteValue(double value)
 
 class BoundedBuffer : public QBuffer {
 public:
-    explicit BoundedBuffer(QByteArray* bytes) : QBuffer(bytes) {}
+    BoundedBuffer(QByteArray* bytes, qint64 limit) : QBuffer(bytes), m_limit(limit) {}
+    bool limitExceeded() const { return m_limitExceeded; }
+    qint64 attemptedSize() const { return m_attemptedSize; }
 
 protected:
     qint64 writeData(const char* data, qint64 size) override
     {
-        if (size < 0 || this->pos() > PreviewCache::MaxFileBytes - HeaderBytes - size)
+        if (size >= 0 && this->pos() <= std::numeric_limits<qint64>::max() - size)
+            m_attemptedSize = std::max(m_attemptedSize, this->pos() + size);
+        if (size < 0 || size > m_limit || this->pos() > m_limit - size) {
+            m_limitExceeded = true;
             return -1;
+        }
 
         return QBuffer::writeData(data, size);
     }
+
+private:
+    qint64 m_limit;
+    qint64 m_attemptedSize = 0;
+    bool m_limitExceeded = false;
 };
 
 void writeColor(QDataStream& stream, const OptionalColor& color)
@@ -334,7 +373,9 @@ bool writePreview(QDataStream& stream, const MeshPreview& preview, const Preview
 // build=true to decode snapshots before the loader begins external publication.
 bool readPreview(
         QDataStream& stream, bool build, PreviewPtr& output,
-        const PreviewCache::IsCanceled& isCanceled, quint64& retainedBytes)
+        const PreviewCache::IsCanceled& isCanceled, quint64& retainedBytes,
+        const PreviewCache::Limits& limits, PreviewCache::Diagnostic* diagnostic,
+        PreviewCache::Statistics* statistics = nullptr)
 {
     if (canceled(isCanceled))
         return false;
@@ -362,6 +403,9 @@ bool readPreview(
     }
 
     quint64 packetBytes = sizeof(MeshPreview) + quint64(instanceCount) * sizeof(MeshPreview::Instance);
+    quint64 packetTriangles = 0;
+    if (preview)
+        preview->instances.reserve(instanceCount);
     for (quint32 i = 0; i < instanceCount; ++i) {
         if (canceled(isCanceled))
             return false;
@@ -421,8 +465,17 @@ bool readPreview(
                 + quint64(triangleCount) * 12 + sizeof(TopoDS_Face) + 256
                 + (faceColor ? sizeof(MeshPreview::FaceStyle) : 0);
         // Also bound decoded object overhead, not just the compact disk payload.
-        if (retainedBytes + packetBytes > quint64(PreviewCache::MaxFileBytes))
+        if (retainedBytes + packetBytes > quint64(limits.decodedBytes)) {
+            if (diagnostic) {
+                diagnostic->code = QStringLiteral("decoded-size-limit");
+                diagnostic->reason = QStringLiteral("Decoded preview memory exceeds the independent cache memory budget");
+                diagnostic->bytes = retainedBytes + packetBytes;
+                diagnostic->limitBytes = quint64(limits.decodedBytes);
+                diagnostic->productId = productId;
+            }
             return false;
+        }
+        packetTriangles += triangleCount;
 
         OccHandle<Poly_Triangulation> mesh;
         if (build) {
@@ -498,6 +551,12 @@ bool readPreview(
     }
 
     retainedBytes += packetBytes;
+    if (statistics) {
+        ++statistics->products;
+        statistics->instances += instanceCount;
+        statistics->triangles += packetTriangles;
+        statistics->decodedBytes = retainedBytes;
+    }
     if (preview) {
         preview->shape = compound;
         preview->estimatedBytes = std::size_t(packetBytes);
@@ -507,38 +566,415 @@ bool readPreview(
     return stream.status() == QDataStream::Ok;
 }
 
-bool parsePayload(
-        const QByteArray& payload, const PreviewCache::Publish& publish,
-        const PreviewCache::IsCanceled& isCanceled)
+bool parsePayload(QIODevice& device, qint64 begin, qint64 end, quint32 count,
+                  const PreviewCache::Publish& publish, const PreviewCache::IsCanceled& isCanceled,
+                  const PreviewCache::Limits& limits, PreviewCache::Diagnostic* diagnostic,
+                  PreviewCache::Statistics* statistics = nullptr)
 {
-    QBuffer buffer;
-    buffer.setData(payload);
-    buffer.open(QIODevice::ReadOnly);
-    QDataStream stream(&buffer);
+    if (!device.seek(begin))
+        return false;
+    QDataStream stream(&device);
     configure(stream);
-    quint32 count = 0;
-    stream >> count;
     if (count == 0 || count > MaxProductCount)
         return false;
 
     quint64 retainedBytes = 0;
     for (quint32 i = 0; i < count; ++i) {
         PreviewPtr preview;
-        if (!readPreview(stream, bool(publish), preview, isCanceled, retainedBytes))
+        if (!readPreview(stream, bool(publish), preview, isCanceled, retainedBytes, limits,
+                         diagnostic, statistics))
             return false;
 
         if (publish && !publish(std::move(preview)))
             return false;
     }
 
-    return stream.status() == QDataStream::Ok && buffer.atEnd() && !canceled(isCanceled);
+    return stream.status() == QDataStream::Ok && device.pos() == end && !canceled(isCanceled);
 }
 
 } // namespace
 
-PreviewCache::PreviewCache(QString directoryOverride)
-    : m_directory(directoryOverride.isEmpty() ? directory() : std::move(directoryOverride))
+struct PreviewCache::Writer::Private {
+    PreviewCache cache;
+    QString key;
+    IsCanceled isCanceled;
+    ReportDiagnostic report;
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<PreviewPtr> queue;
+    std::thread thread;
+    Statistics stats;
+    quint64 queuedBytes = 0;
+    bool finishing = false;
+    bool stopping = false;
+    bool failed = false;
+    bool done = false;
+    bool committed = false;
+    bool diagnosticSent = false;
+
+    Private(PreviewCache cacheValue, QString keyValue, ContentKind kind,
+            IsCanceled cancelValue, ReportDiagnostic reportValue)
+        : cache(std::move(cacheValue)), key(std::move(keyValue)),
+          isCanceled(std::move(cancelValue)), report(std::move(reportValue))
+    {
+        stats.contentKind = kind;
+    }
+
+    void fail(Diagnostic::Kind kind, const QString& code, const QString& reason,
+              quint64 bytes = 0, quint64 limit = 0, quint64 productId = 0)
+    {
+        bool emitDiagnostic = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            failed = true;
+            stopping = true;
+            queue.clear();
+            queuedBytes = 0;
+            emitDiagnostic = !diagnosticSent;
+            diagnosticSent = true;
+        }
+        changed.notify_all();
+        if (emitDiagnostic) {
+            // An optional diagnostic must not terminate a background writer.
+            try {
+                reportDiagnostic(report, kind, code, reason, bytes, limit, productId);
+            }
+            catch (...) {
+            }
+        }
+    }
+
+    bool shouldStop()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (stopping)
+                return true;
+        }
+        if (canceled(isCanceled)) {
+            this->fail(Diagnostic::Kind::Canceled, QStringLiteral("canceled"),
+                       QStringLiteral("Preview cache writing was canceled; the temporary file is discarded"));
+            return true;
+        }
+        return false;
+    }
+
+    void run()
+    {
+        const auto start = Clock::now();
+        try {
+            this->runWriter();
+        }
+        catch (const Standard_Failure& error) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("occt-error"),
+                       QString::fromUtf8(error.GetMessageString() ? error.GetMessageString() : "OCCT cache serialization failed"));
+        }
+        catch (const std::bad_alloc&) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("out-of-memory"),
+                       QStringLiteral("Unable to allocate one bounded cache packet"));
+        }
+        catch (const std::exception& error) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("writer-error"), QString::fromUtf8(error.what()));
+        }
+        catch (...) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("writer-error"),
+                       QStringLiteral("Unexpected optional preview cache failure"));
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stats.writerLifetimeMs = elapsedMs(start);
+            done = true;
+        }
+        changed.notify_all();
+    }
+
+    void runWriter()
+    {
+        const auto openingStart = Clock::now();
+        const QString path = cache.filePath(key);
+        if (path.isEmpty()) {
+            this->fail(Diagnostic::Kind::Skipped, QStringLiteral("invalid-cache-key"),
+                       QStringLiteral("The cache directory or complete SHA-256 key is unavailable"));
+            return;
+        }
+        if (!QDir().mkpath(cache.m_directory)) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("directory-unavailable"),
+                       QStringLiteral("Unable to create the preview cache directory"));
+            return;
+        }
+        QSaveFile file(path);
+        file.setDirectWriteFallback(false);
+        if (!file.open(QIODevice::WriteOnly)) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("file-open-failed"), file.errorString());
+            return;
+        }
+        if (file.write(QByteArray(HeaderBytes, char(0))) != HeaderBytes) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("write-failed"), file.errorString());
+            return;
+        }
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stats.writeMs += elapsedMs(openingStart);
+        }
+        quint64 retainedBytes = 0;
+        quint32 productCount = 0;
+        while (!this->shouldStop()) {
+            PreviewPtr preview;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                changed.wait_for(lock, std::chrono::milliseconds(25), [&] {
+                    return stopping || finishing || !queue.empty();
+                });
+                if (stopping)
+                    return;
+                if (queue.empty()) {
+                    if (finishing)
+                        break;
+                    continue;
+                }
+                preview = std::move(queue.front());
+                queue.pop_front();
+                queuedBytes -= preview->estimatedBytes;
+            }
+            changed.notify_all();
+            const auto packetStart = Clock::now();
+            if (productCount >= MaxProductCount) {
+                this->fail(Diagnostic::Kind::Skipped, QStringLiteral("product-count-limit"),
+                           QStringLiteral("Preview product count exceeds the cache format limit"),
+                           productCount + 1, MaxProductCount, preview->productId);
+                return;
+            }
+            const qint64 remaining = cache.m_limits.fileBytes - file.pos() - FooterBytes;
+            const qint64 packetLimit = std::min(cache.m_limits.packetBytes, remaining);
+            if (packetLimit <= 0) {
+                this->fail(Diagnostic::Kind::Skipped, QStringLiteral("file-size-limit"),
+                           QStringLiteral("Serialized preview data exceeds the disk cache file budget"),
+                           quint64(file.pos() + FooterBytes), quint64(cache.m_limits.fileBytes), preview->productId);
+                return;
+            }
+            QByteArray packet;
+            BoundedBuffer output(&packet, packetLimit);
+            output.open(QIODevice::WriteOnly);
+            QDataStream stream(&output);
+            configure(stream);
+            const auto stop = [this] { return this->shouldStop(); };
+            if (!writePreview(stream, *preview, stop)) {
+                if (this->shouldStop())
+                    return;
+                const bool limitHit = output.limitExceeded();
+                const bool fileLimit = remaining <= cache.m_limits.packetBytes;
+                this->fail(limitHit ? Diagnostic::Kind::Skipped : Diagnostic::Kind::Failed,
+                           limitHit ? (fileLimit ? QStringLiteral("file-size-limit") : QStringLiteral("packet-size-limit"))
+                                    : QStringLiteral("invalid-snapshot"),
+                           limitHit ? QStringLiteral("A preview packet exceeded the bounded serialization budget")
+                                    : QStringLiteral("A preview snapshot has no valid mesh, too many elements, or invalid data"),
+                           quint64(fileLimit ? file.pos() + output.attemptedSize() + FooterBytes : output.attemptedSize()),
+                           quint64(fileLimit ? cache.m_limits.fileBytes : packetLimit), preview->productId);
+                return;
+            }
+            output.close();
+            QBuffer validation(&packet);
+            validation.open(QIODevice::ReadOnly);
+            QDataStream input(&validation);
+            configure(input);
+            Diagnostic detail{Diagnostic::Kind::Failed, QStringLiteral("invalid-snapshot"),
+                              QStringLiteral("A preview packet failed validation before being written")};
+            Statistics packetStats;
+            PreviewPtr ignored;
+            if (!readPreview(input, false, ignored, stop, retainedBytes, cache.m_limits, &detail, &packetStats)
+                    || !validation.atEnd()) {
+                if (!this->shouldStop())
+                    this->fail(detail.kind, detail.code, detail.reason, detail.bytes, detail.limitBytes, preview->productId);
+                return;
+            }
+            if (file.write(packet) != packet.size()) {
+                this->fail(Diagnostic::Kind::Failed, QStringLiteral("write-failed"), file.errorString(),
+                           quint64(file.pos()), quint64(cache.m_limits.fileBytes), preview->productId);
+                return;
+            }
+            hash.addData(packet);
+            ++productCount;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stats.products = productCount;
+                stats.instances += packetStats.instances;
+                stats.triangles += packetStats.triangles;
+                stats.decodedBytes = retainedBytes;
+                stats.fileBytes = quint64(file.pos());
+                stats.peakPacketBytes = std::max(stats.peakPacketBytes, quint64(packet.size()));
+                stats.writeMs += elapsedMs(packetStart);
+            }
+        }
+        if (this->shouldStop())
+            return;
+        if (productCount == 0) {
+            this->fail(Diagnostic::Kind::Skipped, QStringLiteral("empty-preview"),
+                       QStringLiteral("No valid temporary preview products were produced"));
+            return;
+        }
+        const auto commitStart = Clock::now();
+        // Version 2 puts the count at the end. Its checksum can therefore be
+        // computed while streaming, without buffering or re-reading the file.
+        QByteArray footer;
+        QDataStream footerStream(&footer, QIODevice::WriteOnly);
+        configure(footerStream);
+        footerStream << productCount << quint8(stats.contentKind);
+        if (file.write(footer) != footer.size()) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("write-failed"), file.errorString());
+            return;
+        }
+        hash.addData(footer);
+        const qint64 fileSize = file.pos();
+        if (!file.seek(0)) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("write-failed"), file.errorString());
+            return;
+        }
+        QDataStream header(&file);
+        configure(header);
+        header.writeRawData(CacheMagic, 8);
+        header << CacheVersion << quint64(fileSize - HeaderBytes);
+        const QByteArray checksum = hash.result();
+        header.writeRawData(checksum.constData(), checksum.size());
+        if (header.status() != QDataStream::Ok) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("write-failed"), file.errorString());
+            return;
+        }
+        if (this->shouldStop())
+            return;
+        if (!file.commit()) {
+            this->fail(Diagnostic::Kind::Failed, QStringLiteral("commit-failed"), file.errorString());
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            committed = true;
+            stats.fileBytes = quint64(fileSize);
+            stats.writeMs += elapsedMs(commitStart);
+        }
+        cache.trimDirectory(path);
+        reportDiagnostic(report, Diagnostic::Kind::Saved, QStringLiteral("saved"),
+                         QStringLiteral("Temporary preview cache was committed atomically; final CAD is still imported normally"),
+                         quint64(fileSize), quint64(cache.m_limits.fileBytes));
+    }
+};
+
+PreviewCache::Writer::Writer(std::unique_ptr<Private> impl) : d(std::move(impl))
 {
+    d->thread = std::thread([state = d.get()] { state->run(); });
+}
+
+PreviewCache::Writer::~Writer()
+{
+    this->discard(QStringLiteral("writer-abandoned"), QStringLiteral("Cache writer was released before commit"));
+}
+
+bool PreviewCache::Writer::append(PreviewPtr preview)
+{
+    if (!preview) {
+        d->fail(Diagnostic::Kind::Failed, QStringLiteral("invalid-snapshot"),
+                QStringLiteral("A null preview packet cannot be cached"));
+        return false;
+    }
+    if (preview->estimatedBytes > quint64(d->cache.m_limits.decodedBytes)) {
+        d->fail(Diagnostic::Kind::Skipped, QStringLiteral("decoded-size-limit"),
+                QStringLiteral("A detached preview packet already exceeds the cache decoded-memory budget"),
+                quint64(preview->estimatedBytes), quint64(d->cache.m_limits.decodedBytes), preview->productId);
+        return false;
+    }
+    const auto waitStart = Clock::now();
+    bool waited = false;
+    try {
+        std::unique_lock<std::mutex> lock(d->mutex);
+        // As with the display queue, one oversized packet may use an otherwise
+        // empty queue. Its retained size was checked above, and the separate
+        // per-packet budget also bounds the additional serialization buffer.
+        while (!d->queue.empty() && (d->queue.size() >= 64
+                || d->queuedBytes + preview->estimatedBytes > quint64(d->cache.m_limits.queuedBytes))) {
+            if (d->stopping || d->finishing || canceled(d->isCanceled))
+                return false;
+            waited = true;
+            d->changed.wait_for(lock, std::chrono::milliseconds(25));
+        }
+        if (d->stopping || d->finishing || canceled(d->isCanceled))
+            return false;
+        if (waited)
+            d->stats.queueWaitMs += elapsedMs(waitStart);
+        d->queuedBytes += preview->estimatedBytes;
+        d->stats.peakQueuedBytes = std::max(d->stats.peakQueuedBytes, d->queuedBytes);
+        d->queue.push_back(std::move(preview));
+        lock.unlock();
+        d->changed.notify_all();
+        return true;
+    }
+    catch (const std::bad_alloc&) {
+        d->fail(Diagnostic::Kind::Failed, QStringLiteral("out-of-memory"),
+                QStringLiteral("Unable to queue one optional preview packet"));
+        return false;
+    }
+}
+
+bool PreviewCache::Writer::finish(const QString& revalidatedKey)
+{
+    if (revalidatedKey != d->key) {
+        this->discard(QStringLiteral("source-changed"),
+                      QStringLiteral("Source content or import settings changed before cache commit"));
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(d->mutex);
+        d->finishing = true;
+    }
+    d->changed.notify_all();
+    if (d->thread.joinable())
+        d->thread.join();
+    std::lock_guard<std::mutex> lock(d->mutex);
+    return d->committed && !d->failed;
+}
+
+void PreviewCache::Writer::discard(const QString& code, const QString& reason)
+{
+    bool needsStop = false;
+    {
+        std::lock_guard<std::mutex> lock(d->mutex);
+        needsStop = !d->done && !d->committed;
+    }
+    if (needsStop)
+        d->fail(code == QStringLiteral("canceled") ? Diagnostic::Kind::Canceled : Diagnostic::Kind::Skipped, code, reason);
+    if (d->thread.joinable())
+        d->thread.join();
+}
+
+PreviewCache::Statistics PreviewCache::Writer::statistics() const
+{
+    std::lock_guard<std::mutex> lock(d->mutex);
+    return d->stats;
+}
+
+bool PreviewCache::Writer::hasFailed() const
+{
+    std::lock_guard<std::mutex> lock(d->mutex);
+    return d->failed;
+}
+
+PreviewCache::PreviewCache(QString directoryOverride)
+    : PreviewCache(std::move(directoryOverride), Limits{})
+{
+}
+
+PreviewCache::PreviewCache(QString directoryOverride, Limits limits)
+    : m_directory(directoryOverride.isEmpty() ? directory() : std::move(directoryOverride)), m_limits(limits)
+{
+    m_limits.fileBytes = std::clamp(m_limits.fileBytes, qint64(HeaderBytes + FooterBytes), MaxFileBytes);
+    m_limits.directoryBytes = std::clamp(m_limits.directoryBytes, m_limits.fileBytes, MaxDirectoryBytes);
+    m_limits.decodedBytes = std::clamp(m_limits.decodedBytes, qint64(1), MaxDecodedBytes);
+    m_limits.packetBytes = std::clamp(m_limits.packetBytes, qint64(1), MaxPacketBytes);
+    m_limits.queuedBytes = std::clamp(m_limits.queuedBytes, qint64(1), MaxQueuedBytes);
+}
+
+const char* PreviewCache::contentKindName(ContentKind kind)
+{
+    return kind == ContentKind::ConversionPreview ? "conversion-preview" : "final-mesh-preview";
 }
 
 QString PreviewCache::directory()
@@ -546,8 +982,9 @@ QString PreviewCache::directory()
     const QString overridePath = qEnvironmentVariable("MAYO_PREVIEW_CACHE_DIR");
     if (!overridePath.isEmpty())
         return QDir(overridePath).absolutePath();
-
     const QString base = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    // Keep the directory so valid legacy entries can still be read. Their
+    // content key already includes import settings, OCCT and application version.
     return base.isEmpty() ? QString() : QDir(base).filePath(QStringLiteral("mesh-preview-v1"));
 }
 
@@ -555,139 +992,156 @@ QString PreviewCache::filePath(const QString& key) const
 {
     if (m_directory.isEmpty() || !isSha256(key))
         return {};
-
     return QDir(m_directory).filePath(key.toLower() + QLatin1String(CacheExtension));
 }
 
-bool PreviewCache::load(const QString& key, const Publish& publish, const IsCanceled& isCanceled) const
+std::unique_ptr<PreviewCache::Writer> PreviewCache::createWriter(
+        const QString& key, ContentKind kind, IsCanceled isCanceled, ReportDiagnostic report) const
 {
-    const QString path = this->filePath(key);
-    if (path.isEmpty() || !publish || canceled(isCanceled))
+    return std::unique_ptr<Writer>(new Writer(std::make_unique<Writer::Private>(
+        *this, key, kind, std::move(isCanceled), std::move(report))));
+}
+
+bool PreviewCache::load(const QString& key, const Publish& publish, const IsCanceled& isCanceled,
+                        const ReportDiagnostic& report, Statistics* statistics) const
+{
+    Statistics stats;
+    const auto finishStats = [&] { if (statistics) *statistics = stats; };
+    const auto reject = [&](Diagnostic::Kind kind, const QString& code, const QString& reason,
+                            quint64 bytes = 0, quint64 limit = 0, quint64 productId = 0) {
+        finishStats();
+        reportDiagnostic(report, kind, code, reason, bytes, limit, productId);
         return false;
+    };
+    const QString path = this->filePath(key);
+    if (path.isEmpty() || !publish)
+        return reject(Diagnostic::Kind::Skipped, QStringLiteral("invalid-cache-key"),
+                      QStringLiteral("The cache directory, SHA-256 key or preview publisher is unavailable"));
+    if (canceled(isCanceled))
+        return reject(Diagnostic::Kind::Canceled, QStringLiteral("canceled"), QStringLiteral("Cache read was canceled"));
 
     std::vector<PreviewPtr> decoded;
     try {
         QFile file(path);
-        if (!file.open(QIODevice::ReadOnly) || file.size() < HeaderBytes || file.size() > MaxFileBytes)
-            return false;
-
-        const QByteArray bytes = file.read(MaxFileBytes + 1);
-        if (bytes.size() > MaxFileBytes || bytes.size() != file.size() || canceled(isCanceled))
-            return false;
-
-        QDataStream header(bytes);
+        if (!file.exists())
+            return reject(Diagnostic::Kind::Miss, QStringLiteral("not-found"), QStringLiteral("No preview cache exists for this source content and settings"));
+        if (!file.open(QIODevice::ReadOnly))
+            return reject(Diagnostic::Kind::Failed, QStringLiteral("file-open-failed"), file.errorString());
+        stats.fileBytes = quint64(file.size());
+        if (file.size() < HeaderBytes || file.size() > m_limits.fileBytes)
+            return reject(Diagnostic::Kind::Failed, QStringLiteral("file-size-limit"),
+                          QStringLiteral("Cache file is truncated or exceeds the disk file budget"), stats.fileBytes, quint64(m_limits.fileBytes));
+        QDataStream header(&file);
         configure(header);
         std::array<char, 8> magic{};
         quint32 version = 0;
         quint64 payloadSize = 0;
-        std::array<char, 32> checksum{};
+        std::array<char, 32> expectedHash{};
         if (header.readRawData(magic.data(), int(magic.size())) != int(magic.size()))
-            return false;
-
+            return reject(Diagnostic::Kind::Failed, QStringLiteral("header-invalid"), QStringLiteral("Cache header is truncated"));
         header >> version >> payloadSize;
-        if (header.readRawData(checksum.data(), int(checksum.size())) != int(checksum.size())
-                || QByteArray(magic.data(), int(magic.size())) != QByteArray(CacheMagic, 8)
-                || version != CacheVersion || payloadSize != quint64(bytes.size() - HeaderBytes)
+        const bool legacy = version == 1 && QByteArray(magic.data(), 8) == QByteArray(LegacyCacheMagic, 8);
+        const bool current = version == CacheVersion && QByteArray(magic.data(), 8) == QByteArray(CacheMagic, 8);
+        if (header.readRawData(expectedHash.data(), int(expectedHash.size())) != int(expectedHash.size())
+                || (!legacy && !current) || payloadSize != quint64(file.size() - HeaderBytes)
                 || header.status() != QDataStream::Ok)
-        {
-            return false;
+            return reject(Diagnostic::Kind::Failed, QStringLiteral("header-invalid"), QStringLiteral("Cache format, version or payload size is invalid"));
+
+        const auto checksumStart = Clock::now();
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        while (!file.atEnd()) {
+            if (canceled(isCanceled))
+                return reject(Diagnostic::Kind::Canceled, QStringLiteral("canceled"), QStringLiteral("Cache checksum validation was canceled"));
+            const QByteArray chunk = file.read(1024 * 1024);
+            if (chunk.isEmpty() && file.error() != QFileDevice::NoError)
+                return reject(Diagnostic::Kind::Failed, QStringLiteral("read-failed"), file.errorString());
+            hash.addData(chunk);
         }
+        stats.checksumMs = elapsedMs(checksumStart);
+        if (hash.result() != QByteArray(expectedHash.data(), int(expectedHash.size())))
+            return reject(Diagnostic::Kind::Failed, QStringLiteral("checksum-mismatch"), QStringLiteral("Cache payload checksum does not match"));
 
-        const QByteArray payload = QByteArray::fromRawData(bytes.constData() + HeaderBytes, int(payloadSize));
-        if (QCryptographicHash::hash(payload, QCryptographicHash::Sha256)
-                != QByteArray(checksum.data(), int(checksum.size())))
-        {
-            return false;
+        quint32 count = 0;
+        qint64 dataBegin = HeaderBytes;
+        qint64 dataEnd = file.size();
+        if (legacy) {
+            file.seek(HeaderBytes);
+            QDataStream countStream(&file);
+            configure(countStream);
+            countStream >> count;
+            dataBegin += 4;
         }
-
-        // A valid checksum alone is insufficient: validate all indices, sizes,
-        // placements and floating point values before publishing any geometry.
-        if (!parsePayload(payload, {}, isCanceled))
-            return false;
-
-        // Decode fully before publication as well: allocation/OCCT failures must
-        // be ordinary cache misses, with no earlier packets already in the UI.
-        // parsePayload bounds the cumulative retained snapshot memory to 128 MiB.
-        if (!parsePayload(payload, [&](PreviewPtr preview) {
+        else {
+            if (file.size() < HeaderBytes + FooterBytes || !file.seek(file.size() - FooterBytes))
+                return reject(Diagnostic::Kind::Failed, QStringLiteral("footer-invalid"), QStringLiteral("Cache product count is missing"));
+            QDataStream footer(&file);
+            configure(footer);
+            quint8 kind = 0;
+            footer >> count >> kind;
+            if ((kind != quint8(ContentKind::ConversionPreview) && kind != quint8(ContentKind::FinalSnapshot))
+                    || footer.status() != QDataStream::Ok)
+                return reject(Diagnostic::Kind::Failed, QStringLiteral("footer-invalid"), QStringLiteral("Cache preview kind is invalid"));
+            stats.contentKind = ContentKind(kind);
+            dataEnd -= FooterBytes;
+        }
+        Diagnostic detail{Diagnostic::Kind::Failed, QStringLiteral("payload-invalid"),
+                          QStringLiteral("Cache geometry, indices, placements or numeric values are invalid")};
+        const auto validationStart = Clock::now();
+        if (!parsePayload(file, dataBegin, dataEnd, count, {}, isCanceled, m_limits, &detail, &stats)) {
+            if (canceled(isCanceled))
+                return reject(Diagnostic::Kind::Canceled, QStringLiteral("canceled"), QStringLiteral("Cache validation was canceled"));
+            return reject(detail.kind, detail.code, detail.reason, detail.bytes, detail.limitBytes, detail.productId);
+        }
+        stats.validationMs = elapsedMs(validationStart);
+        // The input file is streamed, while decoded packets have a separate
+        // cumulative memory budget. Keep atomic publication on allocation/OCCT
+        // failure: no product reaches the UI until this complete decode succeeds.
+        const auto decodeStart = Clock::now();
+        decoded.reserve(count);
+        if (!parsePayload(file, dataBegin, dataEnd, count, [&](PreviewPtr preview) {
                 decoded.push_back(std::move(preview));
                 return true;
-            }, isCanceled))
-        {
-            return false;
+            }, isCanceled, m_limits, &detail)) {
+            if (canceled(isCanceled))
+                return reject(Diagnostic::Kind::Canceled, QStringLiteral("canceled"), QStringLiteral("Cache decoding was canceled"));
+            return reject(detail.kind, detail.code, detail.reason, detail.bytes, detail.limitBytes, detail.productId);
         }
+        stats.decodeMs = elapsedMs(decodeStart);
     }
-    catch (const Standard_Failure&) {
-        return false;
+    catch (const Standard_Failure& error) {
+        return reject(Diagnostic::Kind::Failed, QStringLiteral("occt-error"),
+                      QString::fromUtf8(error.GetMessageString() ? error.GetMessageString() : "OCCT cache decoding failed"));
     }
     catch (const std::bad_alloc&) {
-        return false;
+        return reject(Diagnostic::Kind::Failed, QStringLiteral("out-of-memory"), QStringLiteral("Unable to allocate the bounded decoded preview"));
     }
-
-    // File bytes and decode temporaries have been released before the publisher
-    // takes ownership. Callback failures are controlled cancellation; exceptions
-    // belong to the caller's queue/UI lifecycle, not to cache decoding.
+    const auto publishStart = Clock::now();
     for (PreviewPtr& preview : decoded) {
         if (canceled(isCanceled) || !publish(std::move(preview)))
-            return false;
+            return reject(Diagnostic::Kind::Canceled, QStringLiteral("publication-canceled"), QStringLiteral("Cached preview publication was canceled"));
     }
-
+    stats.publishMs = elapsedMs(publishStart);
+    finishStats();
+    reportDiagnostic(report, Diagnostic::Kind::Hit, QStringLiteral("hit"),
+                     QStringLiteral("Validated temporary preview loaded; final CAD is still imported normally"), stats.fileBytes, quint64(m_limits.fileBytes));
     return true;
 }
 
-bool PreviewCache::save(
-        const QString& key, const std::vector<PreviewPtr>& previews, const IsCanceled& isCanceled) const
+bool PreviewCache::save(const QString& key, const std::vector<PreviewPtr>& previews,
+                        const IsCanceled& isCanceled, const ReportDiagnostic& report) const
 {
-    const QString path = this->filePath(key);
-    if (path.isEmpty() || previews.empty() || previews.size() > MaxProductCount || canceled(isCanceled))
-        return false;
-
     try {
-        QByteArray payload;
-        BoundedBuffer buffer(&payload);
-        buffer.open(QIODevice::WriteOnly);
-        QDataStream stream(&buffer);
-        configure(stream);
-        stream << quint32(previews.size());
+        auto writer = this->createWriter(key, ContentKind::FinalSnapshot, isCanceled, report);
         for (const PreviewPtr& preview : previews) {
-            if (!preview || !writePreview(stream, *preview, isCanceled))
+            if (!writer->append(preview)) {
+                writer->discard(QStringLiteral("canceled"), QStringLiteral("Preview cache collection stopped before commit"));
                 return false;
+            }
         }
-
-        buffer.close();
-        if (payload.size() + HeaderBytes > MaxFileBytes || !parsePayload(payload, {}, isCanceled))
-            return false;
-
-        if (!QDir().mkpath(m_directory) || canceled(isCanceled))
-            return false;
-
-        QSaveFile file(path);
-        file.setDirectWriteFallback(false);
-        if (!file.open(QIODevice::WriteOnly))
-            return false;
-
-        QDataStream output(&file);
-        configure(output);
-        output.writeRawData(CacheMagic, 8);
-        output << CacheVersion << quint64(payload.size());
-        const QByteArray checksum = QCryptographicHash::hash(payload, QCryptographicHash::Sha256);
-        output.writeRawData(checksum.constData(), checksum.size());
-        if (output.writeRawData(payload.constData(), payload.size()) != payload.size()
-                || output.status() != QDataStream::Ok || canceled(isCanceled))
-        {
-            file.cancelWriting();
-            return false;
-        }
-
-        if (!file.commit())
-            return false;
-
-        this->trimDirectory(path);
-        return true;
+        return writer->finish(key);
     }
-    catch (const Standard_Failure&) {
-        return false;
-    }
-    catch (const std::bad_alloc&) {
+    catch (const std::exception& error) {
+        reportDiagnostic(report, Diagnostic::Kind::Failed, QStringLiteral("writer-start-failed"), QString::fromUtf8(error.what()));
         return false;
     }
 }
@@ -706,7 +1160,7 @@ void PreviewCache::trimDirectory(const QString& preservePath) const
     }
 
     for (const QFileInfo& file : files) {
-        if (total <= MaxDirectoryBytes)
+        if (total <= m_limits.directoryBytes)
             break;
 
         if (isSha256(file.completeBaseName()) && file.absoluteFilePath() != preserveAbsolutePath

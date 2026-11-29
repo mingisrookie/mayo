@@ -23,10 +23,14 @@
 #include "../src/io_occ/step_partial_preview.h"
 
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepGProp.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
+#include <Geom_CylindricalSurface.hxx>
 #include <GProp_GProps.hxx>
 #include <StepBasic_ProductDefinition.hxx>
 #include <StepData_StepModel.hxx>
@@ -37,6 +41,9 @@
 #include <StepShape_ShapeRepresentation.hxx>
 #include <TDataStd_Name.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopExp.hxx>
+#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
+#include <TopTools_ListIteratorOfListOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TransferBRep.hxx>
@@ -192,7 +199,8 @@ std::string documentAttributes(const DocumentPtr& doc)
 }
 
 bool writeAssembly(const FilePath& filepath, bool placeRoot = false,
-                   const char* unit = "MM", const char* externalPrefix = nullptr)
+                   const char* unit = "MM", const char* externalPrefix = nullptr,
+                   bool curved = false)
 {
     TestDocument fixture;
     const auto shapes = fixture.doc->xcaf().shapeTool();
@@ -209,9 +217,23 @@ bool writeAssembly(const FilePath& filepath, bool placeRoot = false,
         return label;
     };
     TopoDS_Shape firstShape = BRepPrimAPI_MakeBox(7., 11., 17.);
+    TopoDS_Shape secondShape = BRepPrimAPI_MakeBox(9., 4., 15.);
+    if (curved) {
+        // Two sewn patches of the same curved surface exercise G1+ continuity
+        // across distinct faces. A closed cylinder adds sharp cap boundaries
+        // and a periodic seam; all are repeated under nontrivial placements.
+        const double pi = std::acos(-1.);
+        const auto surface = makeOccHandle<Geom_CylindricalSurface>(gp_Ax3(), 4.);
+        BRepBuilderAPI_Sewing sewing;
+        sewing.Add(BRepBuilderAPI_MakeFace(surface, 0., pi, 0., 17., 1e-7).Face());
+        sewing.Add(BRepBuilderAPI_MakeFace(surface, pi, 2. * pi, 0., 17., 1e-7).Face());
+        sewing.Perform();
+        firstShape = sewing.SewedShape();
+        secondShape = BRepPrimAPI_MakeCylinder(3., 15.);
+    }
     firstShape.Location(placement(gp_Dir(0, 0, 1), .31, gp_Vec(3, -4, 6)));
     const TDF_Label first = newPart(firstShape, "Asymmetric red part");
-    const TDF_Label second = newPart(BRepPrimAPI_MakeBox(9., 4., 15.), "Asymmetric blue part");
+    const TDF_Label second = newPart(secondShape, "Asymmetric blue part");
     colors->SetColor(first, Quantity_NOC_RED, XCAFDoc_ColorSurf);
     colors->SetColor(second, Quantity_NOC_BLUE1, XCAFDoc_ColorSurf);
     const TDF_Label faceLabel = shapes->AddSubShape(first,
@@ -520,6 +542,7 @@ void TestIO::StepPartial_reusesConvertedProducts_test()
         TopoDS_Shape snapshot;
     };
     std::vector<ConvertedProduct> converted;
+    std::vector<IO::Private::StepProductTiming> productTimings;
     bool actualBindingCountMatchesProgress = true;
     const auto result = IO::Private::stepPartialPreview(reader, actual.doc, nullptr,
             [&](PartialShape&& preview) {
@@ -535,9 +558,38 @@ void TestIO::StepPartial_reusesConvertedProducts_test()
                         && boundGeometry == preview.completedProducts;
                 converted.push_back({entity, binder, TransferBRep::ShapeResult(binder), preview.shape});
                 return true;
+            }, {}, {}, [&](const IO::Private::StepProductTiming& timing) {
+                productTimings.push_back(timing);
             });
     QVERIFY(result == PartialResult::Completed);
     QCOMPARE(converted.size(), std::size_t(2));
+    QCOMPARE(productTimings.size(), std::size_t(4));
+    for (std::size_t i = 0; i < converted.size(); ++i) {
+        const auto& started = productTimings[i * 2];
+        const auto& finished = productTimings[i * 2 + 1];
+        QVERIFY(started.event == IO::Private::StepProductTiming::Event::Started);
+        QVERIFY(finished.event == IO::Private::StepProductTiming::Event::Completed);
+        QCOMPARE(started.ordinal, i + 1);
+        QCOMPARE(finished.ordinal, i + 1);
+        QCOMPARE(finished.totalProducts, converted.size());
+        QCOMPARE(finished.entityId, model->IdentLabel(converted[i].entity));
+        QVERIFY(finished.transferSucceeded);
+        QVERIFY(finished.hasShape);
+        QVERIFY(!finished.canceled);
+        QVERIFY(finished.transferMs >= 0);
+        QVERIFY(finished.copyMs >= 0);
+        QVERIFY(finished.publishMs >= 0);
+        QVERIFY(!finished.operations.empty());
+        double operationMs = 0;
+        for (const auto& operation : finished.operations) {
+            QVERIFY(!operation.progressScope.empty());
+            QVERIFY(operation.elapsedMs >= 0);
+            operationMs += operation.elapsedMs;
+        }
+        // Progress-scope intervals partition the transfer, rather than
+        // multiplying nested scopes into misleading CPU-time totals.
+        QVERIFY(operationMs <= finished.transferMs + 0.1);
+    }
     QVERIFY(actualBindingCountMatchesProgress); // Later product genuinely unconverted at first preview.
     QVERIFY(actual.doc->xcaf().topLevelFreeShapes().IsEmpty());
     for (const auto& product : converted) {
@@ -558,6 +610,87 @@ void TestIO::StepPartial_reusesConvertedProducts_test()
         QVERIFY(TransferBRep::ShapeResult(finalBinder).IsPartner(product.sourceShape));
     }
     QCOMPARE(documentSolids(actual.doc).size(), std::size_t(5));
+}
+
+void TestIO::StepPartial_finalRegularity_test()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const FilePath filepath = directory.filePath("curved-continuity.step").toStdString();
+    QVERIFY(writeAssembly(filepath, true, "MM", nullptr, true));
+    IO::OccStaticVariablesRollback staticVariables;
+    staticVariables.change("read.encoderegularity.angle", .1);
+    TestDocument reference;
+    QVERIFY(readStandard(filepath, reference.doc));
+    TestDocument actual;
+    IO::OccStepReader reader;
+    int previews = 0;
+    reader.setPartialShapeCallback([&](PartialShape&&) { ++previews; return true; });
+    QVERIFY(reader.readFile(filepath, nullptr));
+    QVERIFY(!reader.transfer(actual.doc, nullptr).IsEmpty());
+    QCOMPARE(previews, 2);
+    QVERIFY(sameSolids(documentSolids(actual.doc), documentSolids(reference.doc)));
+    QCOMPARE(documentAttributes(actual.doc), documentAttributes(reference.doc));
+
+    struct EdgeRecord {
+        std::array<double, 7> geometry{};
+        int parents = 0;
+        int continuity = -1;
+        bool seam = false;
+    };
+    const auto records = [](const DocumentPtr& doc) {
+        std::vector<EdgeRecord> result;
+        for (const auto& root : doc->xcaf().topLevelFreeShapes()) {
+            TopTools_IndexedDataMapOfShapeListOfShape ancestors;
+            TopExp::MapShapesAndAncestors(XCaf::shape(root), TopAbs_EDGE, TopAbs_FACE, ancestors);
+            for (int i = 1; i <= ancestors.Extent(); ++i) {
+                const auto edge = TopoDS::Edge(ancestors.FindKey(i));
+                const auto& faces = ancestors.FindFromIndex(i);
+                if (faces.IsEmpty())
+                    continue;
+                EdgeRecord record;
+                record.parents = faces.Extent();
+                const auto firstFace = TopoDS::Face(faces.First());
+                record.seam = BRep_Tool::IsClosed(edge, firstFace);
+                if (faces.Extent() >= 2)
+                    record.continuity = int(BRep_Tool::Continuity(edge, firstFace, TopoDS::Face(faces.Last())));
+                Bnd_Box bounds;
+                BRepBndLib::AddOptimal(edge, bounds, false, false);
+                bounds.Get(record.geometry[0], record.geometry[1], record.geometry[2],
+                           record.geometry[3], record.geometry[4], record.geometry[5]);
+                GProp_GProps length;
+                BRepGProp::LinearProperties(edge, length);
+                record.geometry[6] = length.Mass();
+                result.push_back(record);
+            }
+        }
+        return result;
+    };
+    const auto expected = records(reference.doc);
+    const auto observed = records(actual.doc);
+    QCOMPARE(observed.size(), expected.size());
+    QVERIFY(std::any_of(expected.begin(), expected.end(), [](const auto& edge) { return edge.continuity == int(GeomAbs_C0); }));
+    QVERIFY(std::any_of(expected.begin(), expected.end(), [](const auto& edge) { return edge.continuity > int(GeomAbs_C0); }));
+    QVERIFY(std::any_of(expected.begin(), expected.end(), [](const auto& edge) { return edge.seam; }));
+    std::vector<bool> matched(expected.size(), false);
+    for (const auto& edge : observed) {
+        std::size_t index = 0;
+        for (; index != expected.size(); ++index) {
+            const auto& other = expected[index];
+            if (matched[index] || edge.parents != other.parents
+                    || edge.continuity != other.continuity || edge.seam != other.seam)
+                continue;
+            bool same = true;
+            for (std::size_t j = 0; j < edge.geometry.size(); ++j) {
+                const double scale = std::max({1., std::abs(edge.geometry[j]), std::abs(other.geometry[j])});
+                same = same && std::abs(edge.geometry[j] - other.geometry[j]) <= scale * 2e-7;
+            }
+            if (same)
+                break;
+        }
+        QVERIFY2(index != expected.size(), "Placed edge continuity/seam differs from ordinary STEP import");
+        matched[index] = true;
+    }
 }
 
 void TestIO::StepPartial_cancelBeforeConversion_test()
@@ -787,15 +920,33 @@ void TestIO::StepPartial_diagnosticBeforeTransferCompletion_test()
     bool everyDiagnosticWasImmediate = true;
     bool entityIdentified = false;
     std::size_t diagnosticCount = 0;
+    std::size_t productStartCount = 0;
+    std::size_t productTimingCount = 0;
+    std::size_t assemblyTimingCount = 0;
     std::size_t previewCount = 0;
     const bool imported = m_ioSystem->importInDocument(IO::System::ArgsImport()
             .setTargetDocument(actual.doc)
             .setFilepath(filepath)
             .setPartialShape([&](PartialShape&&) { ++previewCount; return true; })
             .setTransferDiagnostic([&](MessageType, std::string_view message) {
+                // Profiling now uses the same live diagnostic channel. All
+                // messages precede the import-completed callback, but the
+                // final assembly timing is emitted after XDE is populated.
+                everyDiagnosticWasImmediate = everyDiagnosticWasImmediate
+                        && !transferComplete && !entitiesPublished;
+                if (message.find("[STEP product start]") != std::string_view::npos)
+                    ++productStartCount;
+                if (message.find("[STEP product timing]") != std::string_view::npos)
+                    ++productTimingCount;
+                if (message.find("[STEP assembly timing]") != std::string_view::npos)
+                    ++assemblyTimingCount;
+                const bool planDiagnostic = message.find("[STEP preview fallback]") != std::string_view::npos
+                        || message.find("[STEP preview skipped empty root]") != std::string_view::npos;
+                if (!planDiagnostic)
+                    return;
                 ++diagnosticCount;
-                everyDiagnosticWasImmediate = everyDiagnosticWasImmediate && !transferComplete
-                        && !entitiesPublished && actual.doc->xcaf().topLevelFreeShapes().IsEmpty();
+                everyDiagnosticWasImmediate = everyDiagnosticWasImmediate
+                        && actual.doc->xcaf().topLevelFreeShapes().IsEmpty();
                 const std::string identifier = '#' + std::to_string(
                         fallback ? extra.association : extra.productDefinition);
                 entityIdentified = entityIdentified || message.find(identifier) != std::string_view::npos;
@@ -809,6 +960,9 @@ void TestIO::StepPartial_diagnosticBeforeTransferCompletion_test()
     QVERIFY(everyDiagnosticWasImmediate);
     QVERIFY(entityIdentified);
     QCOMPARE(previewCount, fallback ? std::size_t(0) : std::size_t(2));
+    QCOMPARE(productStartCount, previewCount);
+    QCOMPARE(productTimingCount, previewCount);
+    QCOMPARE(assemblyTimingCount, fallback ? std::size_t(0) : std::size_t(1));
     QCOMPARE(documentSolids(actual.doc).size(), std::size_t(5));
 }
 

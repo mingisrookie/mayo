@@ -30,6 +30,13 @@ public:
     const OccHandle<V3d_View>& v3dView() const { return m_view; }
 
     virtual void redraw() = 0;
+    // Keep camera-dependent presentations (notably HLR) current, but defer
+    // their computation together with rendering when the widget uses Qt paint.
+    void redrawAfterCameraChange()
+    {
+        m_cameraChangePending = true;
+        this->redraw();
+    }
     virtual QWidget* widget() = 0;
     virtual bool supportsWidgetOpacity() const = 0;
 
@@ -43,8 +50,19 @@ public:
 protected:
     explicit IWidgetOccView(const OccHandle<V3d_View>& view) : m_view(view) {}
 
+    void renderView()
+    {
+        const bool updateComputed = m_cameraChangePending && m_view->ComputedMode();
+        m_cameraChangePending = false;
+        if (updateComputed)
+            m_view->Update();
+        else
+            m_view->Redraw();
+    }
+
 private:
     OccHandle<V3d_View> m_view;
+    bool m_cameraChangePending = false;
 };
 
 #if OCC_VERSION_HEX >= 0x070600

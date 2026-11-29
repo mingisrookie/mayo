@@ -5,31 +5,40 @@ conversion. The earlier progressive.2 path started publishing only after the
 complete STEP-to-XDE transfer, so its first frame could still follow a long
 blank geometry-conversion stage.
 
+The progressive.6 changes described here are implemented in the working source.
+Release qualification and large-model performance measurements are still in
+progress. The version-specific sections distinguish implementation behavior,
+regression coverage and measurement boundaries from published performance results.
+
 ## Import sequence
 
 1. Read the STEP entity graph and preflight the product/assembly relationships.
    This stage does not convert the complete model. It resolves occurrence
    placements with OCCT's unit-aware SRR/NAUO rules and rejects ambiguous graphs
    before changing the source transfer bindings.
-2. Convert one distinct leaf product with `STEPControl_Reader::TransferEntity`.
-   Report completed geometry immediately, make a deep copy, generate a temporary
-   lightweight display mesh, and enqueue its occurrences. After the first actual
-   frame, continue converting products while a bounded pool meshes previously
-   converted copies concurrently. Shared products are converted once.
+2. Initialize the existing reader through a non-null empty
+   `STEPControl_Reader::TransferList`, then convert distinct leaf products through
+   its `XSControl_TransferReader::TransferOne(..., rec=true)`. This progressive.6
+   path preserves the recorded transfer bindings while obtaining the preview
+   shape directly from its binder. Report completed geometry immediately, make
+   a deep copy, generate a temporary lightweight display mesh, and enqueue its
+   occurrences. After the first actual frame, continue converting products while
+   a bounded pool meshes previously converted copies concurrently. Shared
+   products are converted once.
 3. Complete the ordinary STEPCAF transfer using the same reader and transfer
    process. It reuses the converted product bindings and creates the final XDE
    labels, names, colors and other attributes. Final meshing uses the user's
-   existing full-root quality settings. Starting with progressive.4, assemblies
-   already previewed during conversion use one complete-root mesher invocation;
-   styled cache snapshots copy those existing final meshes without remeshing
-   each product.
+   existing full-root quality settings. Assemblies already previewed during
+   conversion retain the complete-root mesher introduced in progressive.4. The
+   final STEPCAF path also performs the ordinary edge-regularity encoding.
 4. Publish the finished document on the UI thread, replace temporary presentations
    with the exact model, and finish the model tree. Published occurrences become
    selectable while remaining presentations are populated; measurement and
-   export become available after loading completes. Cache entries contain the
-   final styled meshes, not the temporary
-   coarse meshes. Final mapping and optional cache serialization overlap, and
-   the final mapping batches share one completion refresh.
+   export become available after loading completes. Progressive.6 shares the
+   already produced temporary previews with a bounded cache writer. If conversion
+   previews are unavailable, it shares the mesh snapshots already required by
+   the later display path. Final mapping and optional cache serialization
+   overlap, and final mapping batches share a completion refresh.
 
 Text parsing and the first product conversion still precede the first visible
 part. This is progressive geometry conversion, not a streaming STEP text parser.
@@ -64,6 +73,23 @@ and on Fit All. Later model bounds cannot overwrite an already displayed view
 chosen by the user. Choosing TOP or FRONT before any geometry exists preserves
 that orientation while allowing the first visible geometry to fit on screen.
 
+Progressive.6 also removes a duplicate redraw from controller camera edits.
+OCCT's immediate-update mode could synchronously render during a rotation or pan,
+after which the widget performed its explicit redraw as well. The controller
+temporarily suspends immediate updates while changing the camera, restores the
+previous setting, and requests the widget refresh explicitly. Qt can coalesce
+several camera changes into one paint on the QOpenGLWidget backend; the native
+QWidget backend retains its synchronous refresh behavior.
+
+Camera-dependent computed presentations, including hidden-line removal, use
+`Update()` at that refresh; an unchanged-camera refresh uses `Redraw()`. Mesh
+quality, display mode, MSAA, resolution scale, selection and camera animations
+retain their existing settings. Renderer-count regressions check both widget
+scheduling paths and both initial immediate-update states, and compare the final
+camera and computed-presentation pixels with the direct OCCT behavior. These
+checks establish the removed redundant work; application latency still depends
+on the model, renderer and event queue.
+
 Tree interaction has three distinct stages:
 
 | Stage | Available interaction |
@@ -85,7 +111,7 @@ not expose source labels while the importer may still modify them.
 ## CPU concurrency
 
 The STEP reader and its transfer process retain one owner. The reader's actor,
-unit context and product binder map are mutable; simultaneous `TransferEntity`
+unit context and product binder map are mutable; simultaneous product-conversion
 calls on that same reader are not used. Parallel work consists of independent
 detached-product meshes overlapping subsequent STEP conversion and UI rendering.
 
@@ -156,19 +182,38 @@ still cancels and joins the task before destroying it.
 The conversion previews are temporary meshes on detached geometry. They do not
 replace the requested final-quality mesh. The progressive.3 cache path invoked
 the mesher separately for each product after conversion, even though previews
-were already visible. Progressive.4 instead meshes the complete root once and
-uses `snapshotMeshed()` to copy the final product meshes, colors and placements
-for the cache. Parameters still come from the complete root and the user's
-settings. If the source contains boundaryless infinite faces, final meshing
-excludes those faces while retaining the source geometry and independent edges.
+were already visible. Progressive.4 introduced complete-root meshing followed by
+`snapshotMeshed()` copies of the final product meshes for caching. Progressive.6
+retains complete-root final meshing and reuses existing preview packets for the
+cache, removing that cache-only final snapshot pass. Final parameters still come
+from the complete root and the user's settings. Boundaryless infinite faces are
+excluded from meshing while their source geometry and independent edges remain.
 
-After import, final meshing, snapshot extraction and joining the preview workers,
-the background task publishes `documentReady` with a release/acquire handoff.
-The UI can start final mapping at this point. The background task then accesses
-only the source file for cache-key revalidation and its detached cache snapshots;
-it no longer reads or mutates source labels, geometry or triangulations. Cache
-failure does not invalidate a successfully imported model. The document remains
-in the loading state until the task has stopped, preserving close/cancel safety.
+### Deferring repeated edge-regularity work
+
+The earlier per-product `TransferEntity` path called `BeginTransfer`, initialized
+the transfer parameters, converted and recorded the product, then called the
+reader's `ShapeResult()`. That last operation encodes edge regularity and adds a
+temporary top-level shape. The subsequent ordinary STEPCAF root transfer clears
+that shape list and calls `ShapeResult()` over the complete root again.
+
+Progressive.6 uses one public empty `TransferList` call for initialization, then
+`TransferOne(..., rec=true)` and direct binder access for each detached preview.
+The empty list is an allocated sequence with zero elements; its return value of
+zero does not indicate an initialization failure. This keeps OCCT's normal
+recorded results and shape-fix initialization while leaving edge regularity to
+the unchanged final root transfer. The child-product transformation scope still
+ends before that final transfer. Curved regression geometry includes smooth
+adjacent faces, sharp boundaries, periodic seams and repeated placements, with
+final continuity and attributes compared against an ordinary STEPCAF import.
+
+After import, final meshing and joining the preview workers, the background task
+publishes `documentReady` with a release/acquire handoff. The UI can start final
+mapping at this point. The task then accesses only the source file for cache-key
+revalidation and the cache writer's detached packets; it no longer reads or
+mutates source labels, geometry or triangulations. Cache failure does not
+invalidate a successfully imported model. The document remains in the loading
+state until the task and writer have stopped, preserving close/cancel safety.
 
 Final AIS mapping, preview removal and selection activation retain their small
 UI work budgets. The loading scheduler suppresses automatic intermediate
@@ -177,14 +222,34 @@ refreshes after final replacement. User navigation redraws remain enabled.
 This avoids repeatedly drawing both temporary and exact objects during the
 handoff. No geometry, final display quality or selection work is omitted.
 
-The report separates `document_ready_ms` (source ownership handoff),
-`exact_publication_ms` (UI publication start), `presentation_complete_ms` (final
-mapping, selection and tree complete), and `ready_ms` (all of those plus a stopped
-worker). Remaining cache I/O is included in readiness if it outlasts presentation.
-`bulk_final_mesh_ms` and `cache_snapshot_ms` separate the optimized final mesh
-from snapshot extraction. `progressive_redraws` and `final_progressive_redraws`
-count only loading-scheduler refresh requests, excluding user navigation and
-the controller's final ready refresh.
+### State readiness and rendered-frame readiness
+
+| Report field | Boundary |
+| --- | --- |
+| `document_ready_ms` | The worker has released all source-document work; final UI mapping may begin. |
+| `exact_publication_ms` | The UI starts publishing the finished source hierarchy. |
+| `presentation_complete_ms` | Final mapping, preview replacement, selection setup and tree population are complete. |
+| `ready_ms` | Presentation is complete and the import/cache worker has stopped. This retains the existing state-readiness meaning. |
+| `final_frame_ms` | The first observed redraw of a visible model after presentation completion. Earlier preview frames do not satisfy this condition. |
+| `full_frame_ready_ms` | `max(ready_ms, final_frame_ms)` when both were observed; otherwise `null`. |
+| `final_frame_status` | `observed`, `not-visible` or `not-observed`. |
+
+The presentation boundary, and `ready_ms` when the worker is already done, are
+recorded before requesting the final refresh. This handles the native widget's
+synchronous redraw and QOpenGLWidget's deferred paint without adding rendering
+time to the existing state-ready clock. If detached cache work lasts longer than
+presentation, the final frame can precede `ready_ms`. Hidden views do not block
+completion waiting for a visible frame. An unobserved final frame remains `null`,
+including when the bounded wait for a visible frame expires; it is not inferred
+from an old preview frame. These are application redraw boundaries, not physical
+monitor-presentation timestamps.
+
+Remaining cache I/O is included in `ready_ms` if it outlasts presentation.
+`bulk_final_mesh_ms` measures the final mesher; `cache_snapshot_ms` is retained for
+report compatibility and is zero on the current paths that reuse existing
+packets. `progressive_redraws` and `final_progressive_redraws` count only
+loading-scheduler refresh requests, excluding user navigation and the
+controller's explicit final refresh.
 
 ## Immediate fallback diagnostics
 
@@ -215,6 +280,143 @@ Search messages for `[STEP preview fallback]` or
 `[STEP preview skipped empty root]`. A file-wide fallback preserves the standard
 import behavior; diagnostics explain its cause rather than weakening unrelated
 placement, representation or ownership checks.
+
+## Product timing diagnostics in progressive.6
+
+The progressive STEP reader emits per-product diagnostics to the same immediate
+sidecar. The product identifier in these messages is the original STEP file
+identifier, accompanied by its ordinal and the expected number of products.
+
+| Message prefix | Meaning |
+| --- | --- |
+| `[STEP product start]` | The next product is about to enter conversion; includes its ordinal and occurrence count. |
+| `[STEP product timing]` | Conversion, copy and publication boundaries for that product, with `transfer_ok`, `has_shape` and `canceled` flags. |
+| `[STEP product operation]` | Up to three largest recorded intervals attributed to named OCCT progress scopes for that completed product. |
+| `[STEP assembly timing]` | The ordinary final STEPCAF document-transfer duration and resulting root count. |
+
+The product's `transfer_ms` surrounds `TransferOne` and its timing bookkeeping.
+`copy_ms` surrounds the detached `BRepBuilderAPI_Copy`. `publish_ms` surrounds
+the synchronous preview callback, so it can include the initial mesh, queue
+backpressure or the first-frame acknowledgement. These are wall intervals, not
+CPU-time counters. The ordinary final transfer, including its edge-regularity
+pass and XDE attributes, is separately reported as `final_document_transfer_ms`.
+The full loading report's `transfer_ms` already includes the partial and final
+transfer paths; adding that field to the per-product or assembly durations would
+count work twice.
+
+`observed_scope_ms` uses **last-named-progress-scope attribution**. An interval is
+assigned to the most recent named OCCT progress notification until a new name
+arrives or the product finishes. It does not trace entry and exit of the named
+C++ function. Unannounced work after that operation returns can remain attributed
+to its name. The intervals partition the observed product transfer rather than
+summing nested progress scopes, and only the largest three names per product are
+logged. Their aggregate is a partial observation, not proof that a particular
+function consumed that time. Function-level profiling is needed to make that
+attribution.
+
+A `start` without a corresponding timing message identifies unfinished or
+interrupted work. It does not establish a zero duration or a completed product.
+The Windows helper retains these records separately and, when possible, gives a
+lower bound using the last available diagnostic timestamp. It does not infer a
+duration from the time at which the summary is generated.
+
+These product messages are part of the progressive STEP reader diagnostics;
+they do not require `MAYO_INTERACTION_TRACE_FILE`. Timing bookkeeping, formatting,
+application-log delivery and sidecar flushes add work to an instrumented import.
+Comparisons must retain that configuration and the full-import boundaries when
+interpreting a per-product improvement.
+
+## Version 2 preview cache
+
+Progressive.6 writes the already produced immutable preview packets on a
+dedicated writer thread. In the supported early-conversion path,
+`cache_content_kind` is `conversion-preview`: it carries the same temporary
+geometry and occurrence placements that were available before the final XDE
+model. In the fallback display path it is `final-mesh-preview`, using snapshots
+that were already needed for display. Both kinds are temporary display data;
+the exact source is still imported and meshed normally on every open. Final
+appearance and document attributes come from that ordinary import.
+
+The producer and UI share ownership of detached, mesh-only packets. The writer
+does not retain source labels or original faces. It serializes one packet at a
+time, validates it, writes it to a temporary file and updates the payload hash.
+The version 2 product-count/content-kind footer is covered by that hash, allowing
+incremental writing without a full-assembly `QByteArray`. The writer can overlap
+conversion, meshing and final presentation; its queue can apply backpressure to
+producers when serialization falls behind.
+
+The default limits apply to different resources:
+
+| Resource | Default budget |
+| --- | --- |
+| Waiting packets | 32 MiB estimated bytes and at most 64 queued packets; one larger packet is permitted in an otherwise empty queue. |
+| One serialized packet | 256 MiB. |
+| Decoded preview packet storage | 512 MiB cumulative estimate. |
+| One completed cache file | 1 GiB, including header and footer. |
+| Cache directory retention | 4 GiB target, trimmed after a successful commit. |
+
+The 32 MiB queue target is not a process-memory limit. A packet being encoded,
+its serialization buffer, producer-held packets, UI objects and allocator
+overhead are separate. An oversized packet is checked against the decoded
+budget before admission; serialized and cumulative decoded limits are checked
+again by the writer. A large assembly can pass the old total-file ceiling
+without being retained in one serialization buffer, but a packet or assembly
+that exceeds the new limits still skips caching and continues ordinary import.
+
+Commit requires a successful, self-contained import and revalidation of the
+complete source/settings key. Source changes or cancellation before commit
+discard the temporary file and preserve an older complete entry. Atomic
+replacement uses `QSaveFile` with direct-write fallback disabled. Mesh producers
+join before the writer is finalized, and the writer joins before the loading
+worker publishes completion. A cancellation arriving after the final commit
+check can leave a complete valid cache entry; partial payloads are never committed.
+Cache failures are recorded without turning a successful CAD import into a
+failed one.
+
+Cache reads stream the file for checksum and structural validation, then decode
+the complete bounded preview before publishing its first packet. A malformed
+late product therefore cannot leak an earlier cached product into the display.
+Warm first-frame time includes the source-content hash, cache checksum,
+validation, decoding and display work. Version 1 payloads remain readable, but
+the cache key includes format/preview settings, application revision and OCCT
+version. Format compatibility does not imply a cache hit across revisions.
+
+### Cache diagnostics and report fields
+
+`cache_diagnostic` JSONL events record a phase, stable code, reason, byte count,
+limit and preview `product_id` where applicable. That `product_id` identifies a
+preview packet and must not be interpreted as the STEP file identifier used by
+the product-transfer diagnostics. Common codes are:
+
+| Codes | Interpretation |
+| --- | --- |
+| `not-found`, `hit`, `saved` | No matching entry, a fully validated read, or a successful atomic commit. |
+| `disabled`, `invalid-cache-key`, `empty-preview` | Caching is disabled or no valid reusable input was available. |
+| `external-reference-marker`, `external-dependencies` | A source-file key cannot validate the model's external dependencies. |
+| `packet-size-limit`, `file-size-limit`, `decoded-size-limit`, `product-count-limit` | A specific cache resource or format limit was exceeded. |
+| `source-changed`, `source-open-failed`, `source-read-failed`, `source-revalidation-failed` | Source content could not be validated consistently for reuse. |
+| `canceled`, `publication-canceled`, `writer-abandoned`, `import-not-committed`, `import-failed` | Cache work did not reach a completed admissible import/commit. |
+| `header-invalid`, `footer-invalid`, `checksum-mismatch`, `payload-invalid`, `invalid-snapshot` | A cache entry or packet failed integrity or structural validation. |
+| `directory-unavailable`, `file-open-failed`, `read-failed`, `write-failed`, `commit-failed`, `writer-start-failed`, `writer-error`, `commit-error`, `out-of-memory`, `occt-error` | The reason describes an I/O, allocation or serialization failure; ordinary import remains the fallback. |
+
+The final report exposes `cache_read_code`, `cache_write_code`,
+`preview_cache_hit`, `preview_cache_saved`, `cache_format_version` and
+`cache_content_kind`. A hit that needs no new write uses
+`cache_write_code=not-required-cache-hit`. Cached product/instance/triangle
+counts describe only temporary preview data; `exact_instances` describes the
+final mapped model.
+
+`cache_file_bytes` and `cache_decoded_bytes` describe the available cache.
+`cache_processed_*` and `cache_written_bytes` can retain partial writer statistics
+after a skipped or failed write. `cache_peak_queued_bytes` and
+`cache_peak_packet_bytes` describe different peaks. `cache_queue_wait_ms` sums
+producer waits and can include overlapping waits from multiple producers.
+`cache_write_ms` includes serialization, packet validation and file work, while
+`cache_writer_lifetime_ms` also includes time waiting for packets or finalization.
+`source_hash_ms`, `source_revalidation_ms`, `cache_checksum_ms`,
+`cache_validation_ms`, `cache_decode_ms` and `cache_publish_ms` make those costs
+visible separately. They overlap other stages and should not all be summed into
+a new elapsed-loading estimate.
 
 ## Verification contract
 
@@ -260,8 +462,9 @@ at least 10% lower than progressive.3, and its median first frame must not excee
 `max(previous * 1.25, previous + 50 ms)`. Test, package and publication stages
 recalculate these gates from the retained raw reports. CPU time, memory and
 individual measurements are preserved alongside the medians. This comparison
-demonstrates the change on the public fixture, not a promised speedup for every
-industrial model.
+establishes behavior on that public fixture when its gates pass. It does not
+establish a speedup for every industrial model or stand in for the pending
+progressive.6 measurements.
 
 Regression tests compare early geometry and the final document with an ordinary
 STEP import using noncommuting nested rotations/translations, repeated products,
@@ -271,6 +474,16 @@ unconverted at the first callback and the same product binders and source shapes
 survive the final transfer. Additional tests cover detached mesh placement,
 infinite-surface exclusion, final camera bounds, cancellation and external-file
 fallback.
+
+Progressive.6 regression coverage adds final edge-regularity equivalence on
+curved/seamed geometry, actual renderer invocation counts and computed-view
+refresh behavior, concurrent cache producers, a synthetic cache larger than the
+previous 128 MiB ceiling, source-change/cancellation cleanup, bounded-budget
+diagnostics and version 1 reading. A message-lifetime regression covers concurrent
+diagnostics and reentrant log clearing. The independent
+`tests/test_measure_windows_interaction.ps1` checks summary arithmetic, frame
+deduplication, incomplete product logs, old-format availability and cold/warm
+sample admission using synthetic data without launching a CAD import.
 
 The separate `nested-512-empty-root.step` fixture adds an unrelated product with
 a `PRODUCT_DEFINITION_SHAPE` and no shape representation to the unchanged
@@ -312,9 +525,10 @@ Use `LoadOnly` for an end-to-end loading comparison without user input:
 `-MayoPath` optionally selects the current executable; by default it is the
 `mayo.exe` next to the packaged script. `-BaselinePath` accepts an executable or
 its directory. `-Runs` defaults to one and accepts one through ten. When two
-versions are supplied, their order reverses on alternate rounds. Every process
-receives a fresh preview-cache directory, the normal progressive-loading setting
-and automatic preview workers. Operating-system file caches are not cleared.
+versions are supplied, their order reverses on alternate rounds. By default,
+every process receives a fresh preview-cache directory, the normal
+progressive-loading setting and automatic preview workers. Operating-system file
+caches are not cleared.
 Keep both windows on the same monitor, at the same size, using the same display
 and navigation settings. `-DisplayMode` records the operator's chosen setting;
 it does not silently change or programmatically verify the application's mode.
@@ -325,6 +539,38 @@ medians only from successfully completed runs. A ready-time percentage is
 provided only in `LoadOnly` mode when both versions have valid samples and the
 source size/timestamp did not change. A single run is an observation, not a
 statistically stable performance estimate.
+
+### Optional warm reopen
+
+Add `-WarmReopen` to request a second process immediately after each cold run:
+
+```powershell
+.\Measure-Mayo.ps1 -ModelPath 'D:\models\assembly.step' -Mode LoadOnly -Runs 3 `
+    -WarmReopen -DisplayMode 'Shaded with edges'
+```
+
+The second process uses exactly the same preview-cache directory as that
+version's preceding cold run, and writes reports into a separate `*-warm`
+directory. Different versions and rounds retain independent caches. The option
+also works with `Interactive`; each process remains open for actual user input
+until the user closes it.
+
+The top-level `loading_medians` remain cold-only. `warm_loading_medians` admit
+only successful complete reopens that explicitly report `preview_cache_hit=true`
+(the helper also accepts the `cache_hit` alias when present).
+`warm_reopen_pairs` retain each cold and warm first-frame/ready time, process
+result and cache-hit status. A miss, failed import or missing cache-hit field
+remains visible in the raw results and is excluded from warm-cache medians.
+Retaining a directory alone is not evidence of a cache hit. Both phases still
+perform the ordinary exact import; the warm measurement describes earlier
+temporary display plus the normal final-model work.
+
+`first_frame_ms`, `ready_ms`, `final_frame_ms` and `full_frame_ready_ms` are kept
+as separate metrics when the executable supports them. Missing fields from an
+older executable remain unavailable. The existing loading comparison continues
+to compare cold `ready_ms`; new frame fields do not silently change its boundary.
+
+### Interactive and diagnostic summaries
 
 Use a separate interactive run to observe the actual user's input:
 
@@ -337,10 +583,39 @@ Rotate and zoom while previews are loading, including navigation-cube actions.
 After the script announces complete-model readiness, repeat rotation/zoom and
 click at least ten different visible parts, checking tree positioning and
 highlighting. Close Mayo to finish the sample. The per-run
-`interaction-summary.csv` reports counts, median, nearest-rank p95 and maximum
-latency by loading/ready phase, action and endpoint. Small sample counts remain
-visible. Loading times observed during this manual work are not presented as a
-controlled loading comparison.
+`interaction-summary.csv` reports counts, P50/median, nearest-rank P95 and maximum
+latency by loading/ready phase, action and endpoint. **P50 is the arithmetic
+median**: the middle sorted value for an odd count, or the mean of the two middle
+values for an even count. `p50_ms` and the existing `median_ms` are identical.
+**P95 uses nearest rank**, taking the one-based sorted value at
+`ceil(0.95 * sample_count)`. Small sample counts remain visible. Loading times
+observed during this manual work are not presented as a controlled comparison.
+
+When the corresponding records are available, each run also writes:
+
+| File | Contents |
+| --- | --- |
+| `step-hotspots.json` | Complete product records, separately retained unfinished products, top transfer/copy/publication products, observed progress-scope aggregates and final assembly timings. |
+| `step-products.csv` | One flat record per product, preserving absent durations and completion flags. |
+| `step-operations.csv` | Logged progress-scope observations with their product identifiers. |
+| `redraw-summary.csv` | Actual OCCT redraw duration by loading/ready phase and rendering settings, with one sample per identified frame. |
+| `action-redraw-summary.csv` | Those redraw durations associated with a navigation action, plus the number of input samples completing at the frames. |
+
+The hotspot parser prefers the immediate diagnostic sidecar and can fall back to
+plain process-log messages, marking the lack of an event clock in that fallback.
+Malformed JSONL lines and unrecognized timing messages are counted. The JSON
+keeps timing-boundary explanations with the data, including the limitations of
+progress-scope attribution and unfinished products. Unsupported older logs are
+marked unavailable, without fabricated durations.
+
+Redraw summaries deduplicate `document_id + redraw_index`. A Qt paint can satisfy
+several input tokens; each token still contributes its own input-to-frame latency,
+while that redraw contributes once to the frame-duration summary. Action groups
+deduplicate within each action; a frame shared by different actions may appear
+in both groups, so group counts should not be summed as a total frame count.
+Standalone `redraw_completed` records supply the frame's phase and include
+frames with no input. Identified `frame_rendered` metrics provide a fallback
+when a standalone record is absent, with that limitation explicitly reported.
 
 ### Optional interaction trace and timing boundaries
 
@@ -357,6 +632,8 @@ specific input. The trace distinguishes:
 
 - `input_handled`: the Qt input handler has returned.
 - `frame_rendered`: OCCT has completed the next redraw for that viewport.
+- `redraw_completed`: one explicit `Redraw()` or camera-dependent `Update()` has
+  returned; records `redraw_index` and `redraw_ms` independently of input tokens.
 - `tree_synchronized`: the target row was located and tree selection/scroll state
   was updated logically.
 - `tree_paint_processed`: a queued callback after the tree viewport's actual Qt
@@ -369,6 +646,14 @@ input delivery and physical monitor presentation; OCCT redraw completion is not
 a GPU/display fence. The tree paint callback can include intervening event-loop
 work. Those boundaries are recorded in the trace header and must be retained in
 any reported latency claims.
+
+`redraw_ms` measures the explicit OCCT rendering call. Input-to-frame latency
+also includes queueing and other work before the frame callback. Redraw records
+retain the widget backend, computed-mode flag, MSAA samples, resolution scale and
+displayed-structure count. The first record for a view also includes OCCT's
+graphics-device information. A displayed-structure count is a renderer metric,
+not the final assembly occurrence count. These fields allow like-for-like
+comparisons without reducing model quality or altering the user's settings.
 
 Tracing adds file-write and event-recording work. The `LoadOnly` helper leaves
 interaction tracing disabled; interactive measurements describe the instrumented

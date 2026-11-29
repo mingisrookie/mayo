@@ -16,6 +16,10 @@ private slots:
     void loadingViewCubeClick_test_data();
     void loadingModelClickIsBlocked_test();
     void loadingWheelNavigationPreservesCamera_test();
+    void navigationDrawsOnce_test();
+    void navigationDrawsOnce_test_data();
+    void navigationExplicitRedraws_test();
+    void navigationComputedPresentation_test();
     void modelTreeRepeatedInstanceSelection_test();
     void modelTreePublishedLoadingSelection_test();
     void modelTreeSelectionIndexLifecycle_test();

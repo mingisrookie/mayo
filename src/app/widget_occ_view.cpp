@@ -12,9 +12,11 @@
 #include "../graphics/graphics_utils.h"
 #include "../graphics/opengl_utils.h"
 #include "occt_window.h"
+#include "interaction_trace.h"
 #include "qtopengl_utils.h"
 #include "widget_occ_view.h"
 
+#include <QtCore/QElapsedTimer>
 #include <QtGui/QResizeEvent>
 #include <OpenGl_GraphicDriver.hxx>
 
@@ -24,6 +26,21 @@ static void enableMsaa4x(const OccHandle<V3d_View>& view)
 {
     if (view->Viewer()->Driver()->InquireLimit(Graphic3d_TypeOfLimit_MaxMsaa) >= 4)
         view->ChangeRenderingParams().NbMsaaSamples = 4;
+}
+
+template<typename RenderFunction>
+static void redrawOccView(IWidgetOccView* widget, const char* backend, RenderFunction render)
+{
+    if (!InteractionTrace::isEnabled()) {
+        render();
+        return;
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    render();
+    const double elapsedMs = double(timer.nsecsElapsed()) / 1000000.;
+    InteractionTrace::redrawCompleted(widget->widget(), *widget->v3dView(), backend, elapsedMs);
 }
 
 static IWidgetOccView::Creator& getWidgetOccViewCreator()
@@ -136,7 +153,7 @@ void QOpenGLWidgetOccView::paintGL()
     //Handle(V3d_View) aView = !myFocusView.IsNull() ? myFocusView : myView;
     //aView->InvalidateImmediate();
     //AIS_ViewController::FlushViewEvents(myContext, aView, true);
-    this->v3dView()->Redraw();
+    redrawOccView(this, "QOpenGLWidget", [this] { this->renderView(); });
 
     // Reset global GL state after OCCT before redrawing Qt
     QtOpenGlUtils::resetGlStateAfterOcct(this->v3dView());
@@ -169,7 +186,7 @@ OccHandle<Graphic3d_GraphicDriver> QWidgetOccView::createCompatibleGraphicsDrive
 
 void QWidgetOccView::redraw()
 {
-    this->v3dView()->Redraw();
+    redrawOccView(this, "QWidget-native", [this] { this->renderView(); });
     this->signalFrameRendered.send();
 }
 
@@ -193,7 +210,7 @@ void QWidgetOccView::showEvent(QShowEvent*)
 
 void QWidgetOccView::paintEvent(QPaintEvent*)
 {
-    this->v3dView()->Redraw();
+    redrawOccView(this, "QWidget-native", [this] { this->renderView(); });
     this->signalFrameRendered.send();
 }
 

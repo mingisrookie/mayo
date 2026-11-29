@@ -10,6 +10,7 @@
 #include <functional>
 
 class QWidget;
+class V3d_View;
 
 namespace Mayo {
 
@@ -40,6 +41,10 @@ public:
 
     static Token currentToken();
     static void setCurrentAction(const char* action);
+    // Measures the explicit widget render separately from time waiting for Qt
+    // to deliver a paint. Does not enable extra OCCT counters or change quality.
+    static void redrawCompleted(QWidget* viewport, const V3d_View& view,
+                                const char* backend, double elapsedMs);
     // Call only from IWidgetOccView::signalFrameRendered (OCCT redraw completed).
     static void frameRendered(QWidget* viewport);
 

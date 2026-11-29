@@ -10,6 +10,7 @@ param(
     [Parameter(Mandatory)][string]$OcctDistribution,
     [string]$MesaRoot,
     [string]$BaselineDirectory,
+    [string]$V5BaselineDirectory,
     [Parameter(Mandatory)][ValidatePattern('^v\d+\.\d+\.\d+-progressive\.\d+$')][string]$ReleaseTag,
     [string]$OutputDirectory = 'release-output'
 )
@@ -135,7 +136,8 @@ function Assert-VerifiedPreviewConcurrency($Report, [bool]$Serial) {
 function Assert-OptimizedLoadingStages($Report) {
     foreach ($field in @('document_ready_ms', 'exact_publication_ms', 'presentation_complete_ms',
         'final_presentation_ms', 'bulk_final_mesh_ms', 'cache_snapshot_ms', 'progressive_redraws',
-        'final_progressive_redraws', 'worker_complete_ms', 'ready_ms', 'total_ms')) {
+        'final_progressive_redraws', 'worker_complete_ms', 'ready_ms', 'total_ms',
+        'final_frame_ms', 'full_frame_ready_ms')) {
         if ($null -eq $Report.$field -or [double]$Report.$field -lt 0) {
             throw "Missing or invalid optimized loading stage: $field"
         }
@@ -148,9 +150,65 @@ function Assert-OptimizedLoadingStages($Report) {
         -or $Report.presentation_complete_ms -gt $Report.ready_ms `
         -or $Report.worker_complete_ms -gt $Report.ready_ms `
         -or $Report.ready_ms -gt $Report.total_ms `
+        -or $Report.final_frame_status -ne 'observed' `
+        -or $Report.final_frame_ms -lt $Report.presentation_complete_ms `
+        -or $Report.full_frame_ready_ms -gt $Report.total_ms `
+        -or [Math]::Abs($Report.full_frame_ready_ms - [Math]::Max($Report.ready_ms, $Report.final_frame_ms)) -gt 0.001 `
         -or [Math]::Abs($Report.final_presentation_ms - ($Report.presentation_complete_ms - $Report.exact_publication_ms)) -gt 0.001 `
         -or $Report.final_progressive_redraws -ne 1 -or $Report.progressive_redraws -lt 1) {
         throw 'Optimized loading stage order or coalesced final redraw verification failed.'
+    }
+}
+
+function Assert-StreamingPreviewCache($Report, [bool]$ExpectedHit) {
+    if (!$Report.cache_enabled -or $Report.cache_format_version -ne 2 `
+        -or !$Report.cache_temporary_preview_only -or !$Report.cache_source_self_contained `
+        -or $Report.preview_cache_hit -ne $ExpectedHit -or $Report.cache_content_kind -ne 'conversion-preview' `
+        -or $Report.cached_preview_products -ne 64 -or $Report.cached_preview_instances -ne 512 `
+        -or $Report.cached_preview_triangles -le 0 `
+        -or $Report.cache_file_bytes -le 0 -or $Report.cache_file_bytes -gt $Report.cache_file_limit_bytes `
+        -or $Report.cache_decoded_bytes -le 0 -or $Report.cache_decoded_bytes -gt $Report.cache_decoded_limit_bytes `
+        -or $Report.cache_file_limit_bytes -ne 1GB -or $Report.cache_decoded_limit_bytes -ne 512MB `
+        -or $Report.cache_queue_limit_bytes -ne 32MB -or $Report.cache_packet_limit_bytes -ne 256MB) {
+        throw 'Streaming preview-cache format, content, counts or independent size budgets failed.'
+    }
+    foreach ($field in @('cache_queue_wait_ms', 'cache_writer_lifetime_ms', 'cache_checksum_ms',
+        'cache_validation_ms', 'cache_decode_ms', 'cache_publish_ms', 'cache_read_ms', 'cache_write_ms')) {
+        if ($null -eq $Report.$field -or [double]$Report.$field -lt 0) {
+            throw "Invalid streaming cache stage: $field"
+        }
+    }
+    if ($ExpectedHit) {
+        if ($Report.cache_read_code -ne 'hit' -or $Report.preview_cache_saved `
+            -or $Report.cache_write_code -ne 'not-required-cache-hit') {
+            throw 'The warm process did not consume the validated v2 cache.'
+        }
+    }
+    elseif (!$Report.preview_cache_saved -or $Report.cache_read_code -ne 'not-found' `
+        -or $Report.cache_write_code -ne 'saved' -or $Report.cache_processed_products -ne 64 `
+        -or $Report.cache_processed_instances -ne 512 -or $Report.cache_written_bytes -ne $Report.cache_file_bytes `
+        -or $Report.cache_peak_queued_bytes -le 0 `
+        -or $Report.cache_peak_queued_bytes -gt [Math]::Max($Report.cache_queue_limit_bytes, $Report.cache_decoded_limit_bytes) `
+        -or $Report.cache_peak_packet_bytes -le 0 -or $Report.cache_peak_packet_bytes -gt $Report.cache_packet_limit_bytes) {
+        # One oversized retained snapshot may occupy an otherwise empty queue;
+        # its decoded-memory budget still applies independently of packet bytes.
+        throw 'The cold process did not commit a bounded, complete streaming preview cache.'
+    }
+}
+
+function Get-ComparisonBaselineConfiguration([string]$Tag) {
+    switch ($Tag) {
+        'v0.11.0-progressive.3' { return [pscustomobject]@{
+            tag = $Tag; commit = '7f8b344e75b0bf71cb2eab38b76f49c2aad27df0'
+            sha256 = 'b6b2d63986f137b88cf421ec02f8e475058de1465e1f2959308d2e88a666eb8d'
+            folder = 'previous-release-comparison'; suffix = 'v3'
+        } }
+        'v0.11.0-progressive.5' { return [pscustomobject]@{
+            tag = $Tag; commit = '0ed27bf70b7eb8a64aa6361166b6bcfb9146ff2d'
+            sha256 = 'b7717b27ab2a13bda53fb066f903c760063b47a96c9c3dbc6f957b030b69d997'
+            folder = 'v5-release-comparison'; suffix = 'v5'
+        } }
+        default { throw "Unsupported comparison baseline: $Tag" }
     }
 }
 
@@ -191,11 +249,12 @@ function Get-Median([double[]]$Values) {
     return ($ordered[$middle - 1] + $ordered[$middle]) / 2.0
 }
 
-function Assert-PreviousReleaseComparison($Comparison) {
+function Assert-PreviousReleaseComparison($Comparison, [string]$BaselineTag = 'v0.11.0-progressive.3') {
+    $baseline = Get-ComparisonBaselineConfiguration $BaselineTag
     if ($Comparison.schema -ne 1 -or $Comparison.commit -ne $commit -or $Comparison.tag -ne $ReleaseTag `
-        -or $Comparison.baseline.tag -ne 'v0.11.0-progressive.3' `
-        -or $Comparison.baseline.commit -ne '7f8b344e75b0bf71cb2eab38b76f49c2aad27df0' `
-        -or $Comparison.baseline.archive_sha256 -ne 'b6b2d63986f137b88cf421ec02f8e475058de1465e1f2959308d2e88a666eb8d' `
+        -or $Comparison.baseline.tag -ne $baseline.tag `
+        -or $Comparison.baseline.commit -ne $baseline.commit `
+        -or $Comparison.baseline.archive_sha256 -ne $baseline.sha256 `
         -or $Comparison.rounds -ne 5 -or $Comparison.fixture.products -ne 64 -or $Comparison.fixture.instances -ne 512) {
         throw 'Previous-release comparison provenance does not match this build.'
     }
@@ -222,7 +281,10 @@ function Assert-PreviousReleaseComparison($Comparison) {
                 -or $report.process_peak_memory_bytes -le 0) {
                 throw "Incomplete cold-cache comparison run: $($set.Name)/$($run.round)"
             }
-            if ($set.Name -eq 'current') { Assert-OptimizedLoadingStages $report }
+            if ($set.Name -eq 'current') {
+                Assert-OptimizedLoadingStages $report
+                Assert-StreamingPreviewCache $report $false
+            }
         }
     }
     # Recalculate from the retained raw runs; do not trust only a saved pass flag.
@@ -231,24 +293,28 @@ function Assert-PreviousReleaseComparison($Comparison) {
     $previousFirst = Get-Median @($previous | ForEach-Object { [double]$_.report.first_frame_ms })
     $currentFirst = Get-Median @($current | ForEach-Object { [double]$_.report.first_frame_ms })
     $firstLimit = [Math]::Max(1.25 * $previousFirst, $previousFirst + 50.0)
-    if ($currentReady -gt 0.9 * $previousReady) {
-        throw "Full-model ready time did not improve by at least 10% over progressive.3 ($currentReady ms vs $previousReady ms, five-run medians)."
+    $readyLimit = if ($BaselineTag -eq 'v0.11.0-progressive.3') { 0.9 * $previousReady }
+        else { [Math]::Max(1.10 * $previousReady, $previousReady + 50.0) }
+    if ($currentReady -gt $readyLimit) {
+        throw "Full-model ready comparison failed against $BaselineTag ($currentReady ms > $readyLimit ms, five-run medians)."
     }
     if ($currentFirst -gt $firstLimit) {
         throw "The optimized build regressed first-frame latency ($currentFirst ms > $firstLimit ms, five-run medians)."
     }
 }
 
-function Invoke-PreviousReleaseComparison([string]$BaselineBin, [string]$Sample, $Fixture, [string]$EvidenceDirectory) {
+function Invoke-PreviousReleaseComparison([string]$BaselineBin, [string]$Sample, $Fixture, [string]$EvidenceDirectory,
+        [string]$BaselineTag = 'v0.11.0-progressive.3') {
+    $baseline = Get-ComparisonBaselineConfiguration $BaselineTag
     $baselineInfo = Get-Content (Join-Path $BaselineBin 'BUILD-INFO.json') -Raw | ConvertFrom-Json
-    if ($baselineInfo.tag -ne 'v0.11.0-progressive.3' `
-        -or $baselineInfo.commit -ne '7f8b344e75b0bf71cb2eab38b76f49c2aad27df0' `
+    if ($baselineInfo.tag -ne $baseline.tag `
+        -or $baselineInfo.commit -ne $baseline.commit `
         -or $baselineInfo.qt -ne '5.15.2' -or $baselineInfo.occt -ne '7.9.3') {
-        throw 'The comparison baseline is not the verified progressive.3 portable release.'
+        throw "The comparison baseline is not the verified $BaselineTag portable release."
     }
-    $comparisonDirectory = Join-Path $EvidenceDirectory 'previous-release-comparison'
+    $comparisonDirectory = Join-Path $EvidenceDirectory $baseline.folder
     New-Item $comparisonDirectory -ItemType Directory | Out-Null
-    $baselineBackup = Join-Path $output 'baseline-mesa-overlay-backup'
+    $baselineBackup = Join-Path $output "baseline-mesa-overlay-backup-$($baseline.suffix)"
     New-Item $baselineBackup -ItemType Directory | Out-Null
     $baselineOverlay = @()
     $originalCache = $env:MAYO_PREVIEW_CACHE_DIR
@@ -265,7 +331,7 @@ function Invoke-PreviousReleaseComparison([string]$BaselineBin, [string]$Sample,
         }
         function Invoke-ComparisonRun([string]$Mode, [int]$Round) {
             $id = "$Mode-$Round"
-            $runCache = Join-Path $output "gui-preview-cache-comparison-$id"
+            $runCache = Join-Path $output "gui-preview-cache-comparison-$($baseline.suffix)-$id"
             if (Test-Path $runCache) { throw "Comparison requires an empty preview cache: $id" }
             New-Item $runCache -ItemType Directory | Out-Null
             $env:MAYO_PREVIEW_CACHE_DIR = $runCache
@@ -276,6 +342,7 @@ function Invoke-PreviousReleaseComparison([string]$BaselineBin, [string]$Sample,
             $report = Read-VerifiedLoadingReport $reportPath $Fixture.instances $false $Fixture.products
             if ($Mode -eq 'current') {
                 Assert-OptimizedLoadingStages $report
+                Assert-StreamingPreviewCache $report $false
                 Assert-PreviewDiagnosticEvents $reportPath
             }
             return $report
@@ -311,7 +378,10 @@ function Invoke-PreviousReleaseComparison([string]$BaselineBin, [string]$Sample,
             if ($mode -eq 'current') {
                 foreach ($field in @('document_ready_ms', 'exact_publication_ms', 'presentation_complete_ms',
                     'final_presentation_ms', 'bulk_final_mesh_ms', 'cache_snapshot_ms', 'progressive_redraws',
-                    'final_progressive_redraws')) {
+                    'final_progressive_redraws', 'final_frame_ms', 'full_frame_ready_ms',
+                    'cache_queue_wait_ms', 'cache_writer_lifetime_ms', 'cache_checksum_ms',
+                    'cache_validation_ms', 'cache_decode_ms', 'cache_publish_ms', 'cache_read_ms',
+                    'cache_file_bytes', 'cache_decoded_bytes', 'cache_peak_queued_bytes', 'cache_peak_packet_bytes')) {
                     $medians[$mode][$field] = Get-Median @($reports | ForEach-Object { [double]$_.$field })
                 }
             }
@@ -320,7 +390,7 @@ function Invoke-PreviousReleaseComparison([string]$BaselineBin, [string]$Sample,
             schema = 1; commit = $commit; tag = $ReleaseTag; rounds = 5
             baseline = @{
                 tag = $baselineInfo.tag; commit = $baselineInfo.commit
-                archive_sha256 = 'b6b2d63986f137b88cf421ec02f8e475058de1465e1f2959308d2e88a666eb8d'
+                archive_sha256 = $baseline.sha256
             }
             fixture = @{
                 file = $Fixture.file; products = $Fixture.products; instances = $Fixture.instances
@@ -330,10 +400,15 @@ function Invoke-PreviousReleaseComparison([string]$BaselineBin, [string]$Sample,
             runs = $runs; medians = $medians
             ready_ratio = $medians.current.ready_ms / $medians.previous.ready_ms
             ready_improvement_percent = 100.0 * (1.0 - $medians.current.ready_ms / $medians.previous.ready_ms)
-            ready_limit_ms = 0.9 * $medians.previous.ready_ms
+            ready_limit_ms = $(if ($BaselineTag -eq 'v0.11.0-progressive.3') { 0.9 * $medians.previous.ready_ms }
+                else { [Math]::Max(1.10 * $medians.previous.ready_ms, $medians.previous.ready_ms + 50.0) })
             first_frame_limit_ms = [Math]::Max(1.25 * $medians.previous.first_frame_ms, $medians.previous.first_frame_ms + 50.0)
-            ready_guard = 'current median ready <= 0.9 * progressive.3 median ready'
-            first_frame_guard = 'current median first frame <= max(1.25 * progressive.3 median first frame, progressive.3 median first frame + 50 ms)'
+            ready_guard = $(if ($BaselineTag -eq 'v0.11.0-progressive.3') { 'current median ready <= 0.9 * progressive.3 median ready' }
+                else { 'current median ready <= max(1.10 * progressive.5 median ready, progressive.5 median ready + 50 ms)' })
+            first_frame_guard = "current median first frame <= max(1.25 * $BaselineTag median first frame, $BaselineTag median first frame + 50 ms)"
+            ready_endpoint = 'Import worker and exact presentation/tree complete; ready_ms excludes waiting for the final rendered frame.'
+            full_frame_comparison = 'Unavailable: historical releases do not report final_frame_ms/full_frame_ready_ms; current values are reported separately, never substituted for baseline ready_ms.'
+            scope = 'Public synthetic fixture; custom release history, not the official Mayo baseline or an industrial model speed guarantee.'
             runner_logical_processors = [int]$env:NUMBER_OF_PROCESSORS
         }
         $comparison | ConvertTo-Json -Depth 12 |
@@ -341,7 +416,7 @@ function Invoke-PreviousReleaseComparison([string]$BaselineBin, [string]$Sample,
         Write-Host ('Previous-release comparison: full ready {0:N2} -> {1:N2} ms ({2:N1}% less); first frame {3:N2} -> {4:N2} ms (five-run medians).' -f `
             $medians.previous.ready_ms, $medians.current.ready_ms, $comparison.ready_improvement_percent,
             $medians.previous.first_frame_ms, $medians.current.first_frame_ms)
-        Assert-PreviousReleaseComparison $comparison
+        Assert-PreviousReleaseComparison $comparison $BaselineTag
         return $comparison
     }
     finally {
@@ -393,9 +468,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the build revision.' }
 
 if ($Phase -eq 'Test') {
     if (!$MesaRoot) { throw '-MesaRoot is required for the CI graphics tests.' }
-    if (!$BaselineDirectory) { throw '-BaselineDirectory is required for the previous-release timing comparison.' }
+    if (!$BaselineDirectory -or !$V5BaselineDirectory) { throw 'Both progressive.3 and progressive.5 comparison directories are required.' }
     $MesaRoot = (Resolve-Path $MesaRoot).Path
     $BaselineDirectory = (Resolve-Path $BaselineDirectory).Path
+    $V5BaselineDirectory = (Resolve-Path $V5BaselineDirectory).Path
+    Invoke-Logged (Get-Process -Id $PID).Path @('-NoProfile', '-File', (Join-Path $source 'tests/test_measure_windows_interaction.ps1')) `
+        (Join-Path $evidence 'measurement-summary-regression.log')
+    @{ commit = $commit; tag = $ReleaseTag; passed = $true; test = 'test_measure_windows_interaction.ps1' } |
+        ConvertTo-Json | Set-Content (Join-Path $evidence 'measurement-summary-passed.json') -Encoding utf8
     if (!(Test-Path (Join-Path $MesaRoot 'opengl32.dll'))) { throw 'Mesa opengl32.dll is missing.' }
     $discoveryText = & ctest --test-dir $build -C Release --show-only=json-v1
     if ($LASTEXITCODE -ne 0) { throw 'CTest discovery failed.' }
@@ -499,6 +579,7 @@ if ($Phase -eq 'Test') {
                 '--quit-after-load', $progressiveSample) (Join-Path $guiEvidence "$mode.log")
             $verified = Read-VerifiedLoadingReport $reportPath $fixture.instances ($mode -eq 'warm') $fixture.products
             Assert-OptimizedLoadingStages $verified
+            Assert-StreamingPreviewCache $verified ($mode -eq 'warm')
             Assert-PreviewDiagnosticEvents $reportPath
             if ($mode -eq 'cold') { $coldReport = $verified }
             else { $warmReport = $verified }
@@ -522,6 +603,7 @@ if ($Phase -eq 'Test') {
         }
         $serialReport = Read-VerifiedLoadingReport $serialPath $fixture.instances $false $fixture.products
         Assert-OptimizedLoadingStages $serialReport
+        Assert-StreamingPreviewCache $serialReport $false
         Assert-PreviewDiagnosticEvents $serialPath
         Assert-VerifiedPreviewConcurrency $coldReport $false
         Assert-VerifiedPreviewConcurrency $serialReport $true
@@ -556,6 +638,7 @@ if ($Phase -eq 'Test') {
         $emptyRootReport = Read-VerifiedLoadingReport $emptyRootPath $emptyRootFixture.instances $false $emptyRootFixture.products
         Assert-VerifiedPreviewConcurrency $emptyRootReport $false
         Assert-OptimizedLoadingStages $emptyRootReport
+        Assert-StreamingPreviewCache $emptyRootReport $false
         Assert-PreviewDiagnosticEvents $emptyRootPath $emptyRootFixture.emptyProductEntity
         # A deliberately loose guard against artificial scheduler delays. It
         # allows substantial progressive overhead and normal runner variation.
@@ -601,8 +684,29 @@ if ($Phase -eq 'Test') {
                 exact_publication_ms = $report.exact_publication_ms
                 presentation_complete_ms = $report.presentation_complete_ms
                 final_presentation_ms = $report.final_presentation_ms
+                final_frame_status = $report.final_frame_status
+                final_frame_ms = $report.final_frame_ms
+                full_frame_ready_ms = $report.full_frame_ready_ms
                 bulk_final_mesh_ms = $report.bulk_final_mesh_ms
                 cache_snapshot_ms = $report.cache_snapshot_ms
+                cache_format_version = $report.cache_format_version
+                cache_content_kind = $report.cache_content_kind
+                cache_read_code = $report.cache_read_code
+                cache_write_code = $report.cache_write_code
+                cached_preview_products = $report.cached_preview_products
+                cached_preview_instances = $report.cached_preview_instances
+                cache_file_bytes = $report.cache_file_bytes
+                cache_decoded_bytes = $report.cache_decoded_bytes
+                cache_peak_queued_bytes = $report.cache_peak_queued_bytes
+                cache_peak_packet_bytes = $report.cache_peak_packet_bytes
+                cache_queue_wait_ms = $report.cache_queue_wait_ms
+                cache_writer_lifetime_ms = $report.cache_writer_lifetime_ms
+                cache_checksum_ms = $report.cache_checksum_ms
+                cache_validation_ms = $report.cache_validation_ms
+                cache_decode_ms = $report.cache_decode_ms
+                cache_publish_ms = $report.cache_publish_ms
+                cache_read_ms = $report.cache_read_ms
+                cache_write_ms = $report.cache_write_ms
                 progressive_redraws = $report.progressive_redraws
                 final_progressive_redraws = $report.final_progressive_redraws
                 max_ui_batch_ms = $report.max_ui_batch_ms
@@ -643,6 +747,7 @@ if ($Phase -eq 'Test') {
             throw "Default preview workers exceeded the same-run synchronous control limit ($($coldReport.ready_ms) ms > $parallelReadyLimit ms)."
         }
         $previousReleaseComparison = Invoke-PreviousReleaseComparison $BaselineDirectory $progressiveSample $fixture $guiEvidence
+        $v5ReleaseComparison = Invoke-PreviousReleaseComparison $V5BaselineDirectory $progressiveSample $fixture $guiEvidence 'v0.11.0-progressive.5'
         @{
             commit = $commit; tag = $ReleaseTag; fixture = $fixture
             cold = $coldReport; warm = $warmReport; serial = $serialReport; legacy = $legacyReport
@@ -654,6 +759,8 @@ if ($Phase -eq 'Test') {
             parallel_to_serial_ready_ratio = $parallelReadyRatio
             scheduler_guard_passed = $true; scheduler_ready_limit_ms = $readyLimit
             previous_release_comparison = $previousReleaseComparison
+            v5_release_comparison = $v5ReleaseComparison
+            streaming_cache_format = 2; streaming_cache_gate_passed = $true
             graphics_test_driver = 'Mesa 26.1.7 (CI only, excluded from portable package)'
         } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $evidence 'gui-progressive-passed.json') -Encoding utf8
         @{
@@ -693,6 +800,9 @@ if ($regression.commit -ne $commit -or $regression.tag -ne $ReleaseTag `
     -or @($requiredTests | Where-Object { $_ -notin $regression.ctest_names }).Count -ne 0) {
     throw 'Regression evidence does not match this source revision and release tag.'
 }
+$measurementProof = Get-Content (Join-Path $evidence 'measurement-summary-passed.json') -Raw | ConvertFrom-Json
+if (!$measurementProof.passed -or $measurementProof.commit -ne $commit -or $measurementProof.tag -ne $ReleaseTag `
+    -or $measurementProof.test -ne 'test_measure_windows_interaction.ps1') { throw 'Local measurement helper regression evidence is missing or stale.' }
 $guiProofPath = Join-Path $evidence 'gui-progressive-passed.json'
 if (!(Test-Path $guiProofPath)) { throw 'The actual GUI cold/warm loading checks did not pass.' }
 $guiProof = Get-Content $guiProofPath -Raw | ConvertFrom-Json
@@ -700,6 +810,7 @@ if ($guiProof.commit -ne $commit -or $guiProof.tag -ne $ReleaseTag -or $guiProof
     -or !$guiProof.cold_geometry_progress_passed -or !$guiProof.scheduler_guard_passed `
     -or !$guiProof.preview_concurrency_passed -or !$guiProof.parallel_guard_passed `
     -or !$guiProof.empty_root_geometry_progress_passed `
+    -or !$guiProof.streaming_cache_gate_passed -or $guiProof.streaming_cache_format -ne 2 `
     -or $guiProof.empty_root_fixture.file -ne 'nested-512-empty-root.step' `
     -or $guiProof.empty_root_fixture.roots -ne 2 -or $guiProof.empty_root_fixture.geometryRoots -ne 1 `
     -or $guiProof.empty_root_fixture.emptyRoots -ne 1 -or $guiProof.empty_root_fixture.products -ne 64 `
@@ -710,7 +821,10 @@ $coldReport = Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/c
 $warmReport = Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/warm.json') 512 $true 64
 $serialReport = Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/serial.json') 512 $false 64
 $emptyRootReport = Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/empty-root-cold.json') 512 $false 64
-foreach ($report in @($coldReport, $warmReport, $serialReport, $emptyRootReport)) { Assert-OptimizedLoadingStages $report }
+foreach ($report in @($coldReport, $warmReport, $serialReport, $emptyRootReport)) {
+    Assert-OptimizedLoadingStages $report
+    Assert-StreamingPreviewCache $report ([bool]$report.preview_cache_hit)
+}
 Assert-VerifiedPreviewConcurrency $coldReport $false
 Assert-VerifiedPreviewConcurrency $serialReport $true
 Assert-VerifiedPreviewConcurrency $emptyRootReport $false
@@ -720,8 +834,10 @@ foreach ($mode in @('cold', 'warm', 'serial')) {
 Assert-PreviewDiagnosticEvents (Join-Path $evidence 'progressive-gui/empty-root-cold.json') $guiProof.empty_root_fixture.emptyProductEntity
 for ($round = 1; $round -le 5; ++$round) {
     Assert-PreviewDiagnosticEvents (Join-Path $evidence "progressive-gui/previous-release-comparison/current-$round.json")
+    Assert-PreviewDiagnosticEvents (Join-Path $evidence "progressive-gui/v5-release-comparison/current-$round.json")
 }
 Assert-PreviousReleaseComparison $guiProof.previous_release_comparison
+Assert-PreviousReleaseComparison $guiProof.v5_release_comparison 'v0.11.0-progressive.5'
 if ($coldReport.ready_ms -gt [Math]::Max(1.5 * [double]$serialReport.ready_ms, [double]$serialReport.ready_ms + 500.0)) {
     throw 'The parallel/synchronous timing comparison did not pass.'
 }
@@ -840,10 +956,14 @@ Mayo $ReleaseTag — Windows x64 渐进加载版
 在包所在目录打开 PowerShell，使用同一台机器、同一显示器、同一窗口大小及显示模式。
 先测纯加载，期间不要旋转/缩放；每轮自动使用独立空预览缓存，完成后自动退出：
 .\Measure-Mayo.ps1 -ModelPath 'D:\models\assembly.step' -Mode LoadOnly -Runs 3 -BaselinePath 'D:\mayo-old\mayo.exe' -DisplayMode '着色+边线'
+如需同时测再次打开，可加 -WarmReopen；每轮先测空缓存，再用该轮的缓存目录重开，
+汇总分别保留 cold/warm。-BaselinePath 用于支持 --loading-report 的自定义版本；
+官方 Mayo v0.10.0 不支持此参数，需要按单独的官方对照方法采样，不能当作 0ms 对照。
 再采样真实操作（窗口保持打开，操作结束后关闭 Mayo 才生成本轮汇总）：
 .\Measure-Mayo.ps1 -ModelPath 'D:\models\assembly.step' -Mode Interactive -DisplayMode '着色+边线'
 加载时旋转、滚轮缩放并点导航立方体；完整就绪后重复旋转，点击至少 10 个不同零件，
-观察模型树定位及高亮。脚本将报告每类真实事件的样本数、中位数、p95和最大耗时。
+观察模型树定位及高亮。脚本将报告每类真实事件的样本数、中位数、p95和最大耗时，
+并区分输入事件数、实际完成的不同绘制帧及合并到同一帧的输入数。
 模型直接从原路径读取；报告、日志与独立缓存仅保存在本机 Documents/MayoMeasurements，
 不复制或上传原始 STEP。可用 -OutputDirectory 指定一个新的本地结果目录。
 显示模式由 -DisplayMode 记录并由操作者保持一致，脚本不自动更改程序显示设置。
@@ -851,6 +971,7 @@ Mayo $ReleaseTag — Windows x64 渐进加载版
 只有双方同口径的实测数据才能比较旋转或点选延迟，不从单侧数据推断提速比例。
 程序记录的边界为 Qt 输入handler开始到 OCCT redraw完成、树逻辑同步完成，或树viewport
 Paint事件处理后的回调；这些数值不包含操作系统输入投递与显示器实际呈现延迟。
+未命中模型树行或没有对应绘制完成事件的输入保留为未匹配，不计作成功或 0ms。
 手动操作期间的加载耗时只作观察；新旧加载百分比仅在 LoadOnly 模式生成。
 
 samples/progressive/nested-512.step 是公开合成装配：1 个根装配、64 种零件、512 个实例。
@@ -875,6 +996,9 @@ progressive-gui 记录实际 mayo.exe 对合成装配的首次/再次加载：�
 少于总数；报告字段为 first_frame_before_geometry_complete、geometry_complete_ms、
 geometry_total_products 和 geometry_completed_at_first_frame。仅在网格化结束前显示不算通过。
 均在后台任务完成前捕获实际预览首帧，首次保存预览缓存、再次命中缓存。
+缓存为格式 v2 的流式临时预览；验证保存/命中原因码、64 种产品和 512 个实例，
+以及文件、解码内存、队列和单个数据包的独立预算。热命中后仍读取、转换完整 STEP，
+缓存不作为编辑、选择或测量的完整几何来源。缓存数据保存在本机，不随测量日志上传。
 serial.json 使用独立空缓存和 MAYO_PREVIEW_WORKERS=0，记录关闭预览并发后的同步对照，
 也必须在全部几何转换完成前显示首帧，并最终完成 512 个实例。
 empty-root-cold.json 使用另一个独立空缓存验证带空顶层产品的 STEP，同样必须在
@@ -894,9 +1018,15 @@ previous-release-comparison 记录与已发布 progressive.3 的同机对比：�
 本版发布还要求完整就绪中位数至少较前版降低 10%，首帧中位数不超过
 max(前版的 1.25 倍, 前版 + 50 ms)。所有比较运行均须在几何转换完成前显示首帧，
 并最终完成 512 个实例。该门槛验证公开样例的实际优化，不代表所有工业模型的速度承诺。
+v5-release-comparison 另保留与 progressive.5 的 5 组交替对照：完整就绪中位数不超过
+max(v5 的 1.10 倍, v5 + 50 ms)，首帧不超过 max(v5 的 1.25 倍, v5 + 50 ms)。
+这些是公开样例的回退容差；官方 Mayo v0.10.0 与自定义历史版本分别标识。
 document_ready_ms 标记后台释放源文档所有权，exact_publication_ms 标记开始建立完整展示，
 presentation_complete_ms 标记完整展示和树就绪；final_presentation_ms 是后二者的差。
 ready_ms 仍必须晚于后台任务和完整展示两者完成，缓存写入不会被漏算成已经就绪。
+ready_ms 不等待完整模型的最后一帧绘制；新增 final_frame_ms 记录实际完成的完整模型帧，
+full_frame_ready_ms 为 ready_ms 与 final_frame_ms 的较大值。当前版自动退出必须观察到
+该完整帧。旧版未记录这些字段时显示不可用，不拿旧版 ready_ms 与新版完整帧耗时相除。
 bulk_final_mesh_ms、cache_snapshot_ms 分别记录最终网格计算与已有网格缓存快照准备。
 progressive_redraws 记录加载调度发起的重绘，final_progressive_redraws 必须为 1，
 表示完整展示建立过程中合并重复重绘；用户主动导航产生的画面更新不计入该数。
@@ -905,6 +1035,8 @@ process_cpu_ms 与 total_ms 使用相同测量区间；两者之比表示平均 
 conversion_preview_ms 是网格计算时长的总和，并发时可能大于实际经过的时间。
 这用于拦截额外等待，不保证渐进模式总耗时更短，也不保证工业模型取得相同表现。
 CI 图形验证使用 Mesa；本便携包不含 Mesa opengl32.dll，使用机器的显卡驱动。
+measurement-summary-regression.log 记录本机采样脚本的纯数据回归，验证缺失事件、
+多输入合帧、冷暖汇总及旧版字段缺失时的处理，不启动或上传私有模型。
 package-smoke-passed.json 记录在独立打包目录中执行的 CLI 系统信息与 STEP→BREP 检查。
 真实工业模型的加载速度、显卡表现和交互体验仍需用上述步骤验证。
 
@@ -924,6 +1056,13 @@ package-smoke-passed.json 记录在独立打包目录中执行的 CLI 系统信�
     interaction_trace_environment = 'MAYO_INTERACTION_TRACE_FILE'
     interaction_trace_schema = 1
     local_measurement_script = 'Measure-Mayo.ps1'
+    local_measurement_summary_regression = 'test_measure_windows_interaction.ps1'
+    local_measurement_warm_reopen = $true
+    preview_cache_format = 2
+    preview_cache_content = 'temporary conversion-preview; full STEP import remains required'
+    ready_endpoint = 'worker plus exact presentation/tree completion'
+    full_frame_endpoint = 'max(ready_ms, final_frame_ms); actual final frame required'
+    comparison_baselines = @('v0.11.0-progressive.3', 'v0.11.0-progressive.5')
 } | ConvertTo-Json | Set-Content (Join-Path $stage 'BUILD-INFO.json') -Encoding utf8
 
 # Validate the actual package with no Qt/OCCT development directories on PATH,

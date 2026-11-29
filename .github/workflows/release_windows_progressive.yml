@@ -12,7 +12,7 @@ on:
       release_tag:
         description: 'New progressive-loading release tag, or an unfinished draft'
         required: false
-        default: v0.11.0-progressive.5
+        default: v0.11.0-progressive.6
         type: string
       publish:
         description: 'Publish the verified Windows package as Latest in our fork'
@@ -49,6 +49,8 @@ jobs:
       MESA_SHA256: c75afbaf82f7f9cbced08e879298243acebec89080c4e1fb481417357d7086fd
       BASELINE_TAG: v0.11.0-progressive.3
       BASELINE_SHA256: b6b2d63986f137b88cf421ec02f8e475058de1465e1f2959308d2e88a666eb8d
+      V5_BASELINE_TAG: v0.11.0-progressive.5
+      V5_BASELINE_SHA256: b7717b27ab2a13bda53fb066f903c760063b47a96c9c3dbc6f957b030b69d997
 
     steps:
       - name: Checkout the exact revision to build
@@ -73,7 +75,7 @@ jobs:
           }
           $isTagPush = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF.StartsWith('refs/tags/')
           $tag = if ($isTagPush) { $env:GITHUB_REF_NAME } else { $env:REQUESTED_TAG }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.11.0-progressive.5' }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = 'v0.11.0-progressive.6' }
           if ($tag -notmatch '^v\d+\.\d+\.\d+-progressive\.\d+$') { throw 'Invalid progressive-loading release tag.' }
           $sha = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve source revision.' }
@@ -152,28 +154,34 @@ jobs:
           "MESA_ROOT=$($mesaGl[0].DirectoryName)" >> $env:GITHUB_ENV
           "RELEASE_QT_ROOT=$qtRoot" >> $env:GITHUB_ENV
 
-      - name: Download the verified previous release for same-run timing comparison
+      - name: Download the two verified historical releases for same-run comparisons
         run: |
           $ErrorActionPreference = 'Stop'
-          $baseline = Join-Path $env:RUNNER_TEMP 'mayo-progressive-baseline'
-          New-Item $baseline -ItemType Directory | Out-Null
-          $archive = Join-Path $baseline 'previous-release.zip'
-          $name = "mayo-$($env:BASELINE_TAG)-windows-x64-portable"
-          $url = "https://github.com/mingisrookie/mayo/releases/download/$($env:BASELINE_TAG)/$name.zip"
-          Invoke-WebRequest $url -OutFile $archive
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:BASELINE_SHA256) {
-            throw 'Previous-release archive checksum mismatch.'
+          $baselines = @(
+            @{ Tag = $env:BASELINE_TAG; Sha = $env:BASELINE_SHA256; Commit = '7f8b344e75b0bf71cb2eab38b76f49c2aad27df0'; Output = 'BASELINE_DIRECTORY' },
+            @{ Tag = $env:V5_BASELINE_TAG; Sha = $env:V5_BASELINE_SHA256; Commit = '0ed27bf70b7eb8a64aa6361166b6bcfb9146ff2d'; Output = 'V5_BASELINE_DIRECTORY' }
+          )
+          foreach ($baseline in $baselines) {
+            $directory = Join-Path $env:RUNNER_TEMP "mayo-baseline-$($baseline.Tag)"
+            New-Item $directory -ItemType Directory | Out-Null
+            $archive = Join-Path $directory 'previous-release.zip'
+            $name = "mayo-$($baseline.Tag)-windows-x64-portable"
+            $url = "https://github.com/mingisrookie/mayo/releases/download/$($baseline.Tag)/$name.zip"
+            Invoke-WebRequest $url -OutFile $archive
+            if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $baseline.Sha) {
+              throw "Historical release archive checksum mismatch: $($baseline.Tag)"
+            }
+            & 7z x $archive "-o$directory" -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Previous-release archive extraction failed.' }
+            $root = Join-Path $directory $name
+            if (!(Test-Path (Join-Path $root 'mayo.exe'))) { throw 'Previous-release executable is missing.' }
+            $info = Get-Content (Join-Path $root 'BUILD-INFO.json') -Raw | ConvertFrom-Json
+            if ($info.tag -ne $baseline.Tag -or $info.commit -ne $baseline.Commit `
+                -or $info.qt -ne '5.15.2' -or $info.occt -ne '7.9.3') {
+              throw 'Previous-release metadata does not match the pinned comparison version.'
+            }
+            "$($baseline.Output)=$root" >> $env:GITHUB_ENV
           }
-          & 7z x $archive "-o$baseline" -y | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw 'Previous-release archive extraction failed.' }
-          $root = Join-Path $baseline $name
-          if (!(Test-Path (Join-Path $root 'mayo.exe'))) { throw 'Previous-release executable is missing.' }
-          $info = Get-Content (Join-Path $root 'BUILD-INFO.json') -Raw | ConvertFrom-Json
-          if ($info.tag -ne $env:BASELINE_TAG -or $info.commit -ne '7f8b344e75b0bf71cb2eab38b76f49c2aad27df0' `
-              -or $info.qt -ne '5.15.2' -or $info.occt -ne '7.9.3') {
-            throw 'Previous-release metadata does not match the pinned comparison version.'
-          }
-          "BASELINE_DIRECTORY=$root" >> $env:GITHUB_ENV
 
       - name: Compile the updated bundled translations
         run: |
@@ -202,7 +210,7 @@ jobs:
           ./scripts/package-windows-progressive.ps1 -Phase Test `
             -BuildDirectory build -QtRoot $env:RELEASE_QT_ROOT -OcctRoot $env:OCCT_ROOT `
             -OcctDistribution $env:OCCT_DISTRIBUTION -MesaRoot $env:MESA_ROOT `
-            -BaselineDirectory $env:BASELINE_DIRECTORY `
+            -BaselineDirectory $env:BASELINE_DIRECTORY -V5BaselineDirectory $env:V5_BASELINE_DIRECTORY `
             -ReleaseTag $env:RELEASE_TAG -OutputDirectory release-output
 
       - name: Assemble and smoke-test the native-driver portable ZIP
@@ -271,52 +279,27 @@ jobs:
           $smoke = Get-Content release-output/evidence/package-smoke-passed.json -Raw | ConvertFrom-Json
           $regression = Get-Content release-output/evidence/regression-passed.json -Raw | ConvertFrom-Json
           $gui = Get-Content release-output/evidence/gui-progressive-passed.json -Raw | ConvertFrom-Json
-          function Assert-OptimizedLoadingStages($Report) {
-            foreach ($field in @('document_ready_ms', 'exact_publication_ms', 'presentation_complete_ms',
-                'final_presentation_ms', 'bulk_final_mesh_ms', 'cache_snapshot_ms', 'progressive_redraws',
-                'final_progressive_redraws', 'worker_complete_ms', 'ready_ms', 'total_ms')) {
-              if ($null -eq $Report.$field -or [double]$Report.$field -lt 0) {
-                throw "Missing or invalid optimized loading stage: $field"
-              }
-            }
-            if ($Report.document_ready_ms -gt $Report.exact_publication_ms `
-                -or $Report.document_ready_ms -gt $Report.worker_complete_ms `
-                -or $Report.exact_publication_ms -gt $Report.presentation_complete_ms `
-                -or $Report.presentation_complete_ms -gt $Report.ready_ms `
-                -or $Report.worker_complete_ms -gt $Report.ready_ms `
-                -or $Report.ready_ms -gt $Report.total_ms `
-                -or [Math]::Abs($Report.final_presentation_ms - ($Report.presentation_complete_ms - $Report.exact_publication_ms)) -gt 0.001 `
-                -or $Report.final_progressive_redraws -ne 1 -or $Report.progressive_redraws -lt 1) {
-              throw 'Optimized loading stage order or coalesced final redraw verification failed.'
-            }
+          # Reuse only the pure verification functions from this exact checked-out
+          # source revision. Test, Package and Publish enforce the same raw-data gates.
+          $commit = $env:RELEASE_COMMIT
+          $ReleaseTag = $env:RELEASE_TAG
+          $tokens = $null
+          $parseErrors = $null
+          $validationAst = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD 'scripts/package-windows-progressive.ps1'), [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -ne 0) { throw ($parseErrors | Out-String) }
+          foreach ($name in @('Get-Median', 'Get-ComparisonBaselineConfiguration', 'Assert-OptimizedLoadingStages',
+              'Assert-StreamingPreviewCache', 'Assert-PreviewDiagnosticEvents', 'Assert-PreviousReleaseComparison')) {
+            $definitions = @($validationAst.FindAll({ param($node)
+              $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+            }, $true))
+            if ($definitions.Count -ne 1) { throw "Missing or ambiguous verification helper: $name" }
+            Invoke-Expression $definitions[0].Extent.Text
           }
-          function Assert-PreviewDiagnosticEvents([string]$ReportPath, [long]$EmptyProductEntity = 0) {
-            $eventsPath = "$ReportPath.events.jsonl"
-            if (!(Test-Path $eventsPath)) { throw "Missing immediate loading diagnostics: $eventsPath" }
-            $events = @(Get-Content $eventsPath | Where-Object { ![string]::IsNullOrWhiteSpace($_) } |
-              ForEach-Object { $_ | ConvertFrom-Json })
-            if ($events.Count -eq 0) { throw "Empty loading diagnostics: $eventsPath" }
-            if ($events[0].event -ne 'load_started' -or [string]::IsNullOrWhiteSpace($events[0].file)) {
-              throw "Loading diagnostics did not record the source at startup: $eventsPath"
-            }
-            foreach ($event in $events) {
-              if ($null -eq $event.elapsed_ms -or $event.elapsed_ms -lt 0 -or [string]::IsNullOrWhiteSpace($event.event)) {
-                throw "Invalid immediate loading event: $eventsPath"
-              }
-            }
-            $messages = @($events | Where-Object { $_.PSObject.Properties['message'] })
-            $fallbacks = @($messages | Where-Object { ([string]$_.message).Contains('[STEP preview fallback]') })
-            $skips = @($messages | Where-Object { ([string]$_.message).Contains('[STEP preview skipped empty root]') })
-            if ($fallbacks.Count -ne 0) { throw "A supported GUI fixture unexpectedly fell back from STEP previews: $eventsPath" }
-            if ($EmptyProductEntity -gt 0) {
-              $entityPattern = '#' + [string]$EmptyProductEntity + '(?![0-9])'
-              if (@($skips | Where-Object { $_.message -match $entityPattern }).Count -eq 0) {
-                throw "The empty-root diagnostic omitted the actual STEP #$EmptyProductEntity identifier: $eventsPath"
-              }
-            }
-            elseif ($skips.Count -ne 0) {
-              throw "The ordinary GUI fixture unexpectedly skipped an empty root: $eventsPath"
-            }
+          $measurementProof = Get-Content release-output/evidence/measurement-summary-passed.json -Raw | ConvertFrom-Json
+          if (!$measurementProof.passed -or $measurementProof.commit -ne $commit -or $measurementProof.tag -ne $ReleaseTag `
+              -or $measurementProof.test -ne 'test_measure_windows_interaction.ps1') {
+            throw 'Local measurement helper regression evidence is missing or stale.'
           }
           foreach ($proof in @($smoke, $regression, $gui)) {
             if ($proof.commit -ne $env:RELEASE_COMMIT -or $proof.tag -ne $env:RELEASE_TAG) {
@@ -335,12 +318,16 @@ jobs:
               throw "Actual GUI loading verification did not pass: $mode"
             }
             Assert-OptimizedLoadingStages $report
+            Assert-StreamingPreviewCache $report ($mode -eq 'warm')
           }
           if ($gui.cold.preview_cache_hit -or !$gui.cold.preview_cache_saved -or !$gui.warm.preview_cache_hit `
               -or $gui.serial.preview_cache_hit -or !$gui.serial.preview_cache_saved `
               -or $gui.empty_root_cold.preview_cache_hit -or !$gui.empty_root_cold.preview_cache_saved `
               -or $gui.legacy.status -ne 'complete' -or $gui.legacy.progressive) {
             throw 'GUI cache reuse or legacy loading control did not pass.'
+          }
+          if (!$gui.streaming_cache_gate_passed -or $gui.streaming_cache_format -ne 2) {
+            throw 'The version 2 streaming preview-cache gates did not pass.'
           }
           if (!$gui.empty_root_geometry_progress_passed `
               -or $gui.empty_root_fixture.file -ne 'nested-512-empty-root.step' `
@@ -353,9 +340,6 @@ jobs:
             Assert-PreviewDiagnosticEvents "release-output/evidence/progressive-gui/$mode.json"
           }
           Assert-PreviewDiagnosticEvents 'release-output/evidence/progressive-gui/empty-root-cold.json' $gui.empty_root_fixture.emptyProductEntity
-          for ($round = 1; $round -le 5; ++$round) {
-            Assert-PreviewDiagnosticEvents "release-output/evidence/progressive-gui/previous-release-comparison/current-$round.json"
-          }
           # A first frame before meshing/worker completion is insufficient: the
           # cold run must display real geometry while later products still await
           # geometric conversion, without using a persisted preview.
@@ -401,47 +385,12 @@ jobs:
           if (!$gui.preview_concurrency_passed -or !$gui.parallel_guard_passed -or $gui.cold.ready_ms -gt $parallelLimit) {
             throw 'The parallel/synchronous GUI timing regression guard did not pass.'
           }
-          $comparison = $gui.previous_release_comparison
-          if ($comparison.schema -ne 1 -or $comparison.commit -ne $env:RELEASE_COMMIT -or $comparison.tag -ne $env:RELEASE_TAG `
-              -or $comparison.baseline.tag -ne 'v0.11.0-progressive.3' `
-              -or $comparison.baseline.commit -ne '7f8b344e75b0bf71cb2eab38b76f49c2aad27df0' `
-              -or $comparison.baseline.archive_sha256 -ne 'b6b2d63986f137b88cf421ec02f8e475058de1465e1f2959308d2e88a666eb8d' `
-              -or $comparison.rounds -ne 5 -or $comparison.fixture.products -ne 64 -or $comparison.fixture.instances -ne 512 `
-              -or @($comparison.runs).Count -ne 10) {
-            throw 'Previous-release performance evidence does not match this package.'
-          }
-          $previousRuns = @($comparison.runs | Where-Object mode -eq 'previous')
-          $currentRuns = @($comparison.runs | Where-Object mode -eq 'current')
-          foreach ($set in @($previousRuns, $currentRuns)) {
-            if ($set.Count -ne 5 -or @(Compare-Object @(1, 2, 3, 4, 5) @($set | ForEach-Object round | Sort-Object)).Count -ne 0) {
-              throw 'Five independent cold-cache samples are required for each compared version.'
+          Assert-PreviousReleaseComparison $gui.previous_release_comparison
+          Assert-PreviousReleaseComparison $gui.v5_release_comparison 'v0.11.0-progressive.5'
+          foreach ($folder in @('previous-release-comparison', 'v5-release-comparison')) {
+            foreach ($round in 1..5) {
+              Assert-PreviewDiagnosticEvents "release-output/evidence/progressive-gui/$folder/current-$round.json"
             }
-            foreach ($run in $set) {
-              $report = $run.report
-              if ($report.status -ne 'complete' -or !$report.progressive -or $report.preview_cache_hit `
-                  -or !$report.preview_cache_saved -or $report.exact_instances -ne 512 `
-                  -or !$report.first_frame_before_geometry_complete -or $report.geometry_total_products -ne 64 `
-                  -or $report.geometry_completed_at_first_frame -le 0 -or $report.geometry_completed_at_first_frame -ge 64 `
-                  -or $null -eq $report.first_frame_ms -or $report.first_frame_ms -lt 0 `
-                  -or $null -eq $report.geometry_complete_ms -or $report.first_frame_ms -ge $report.geometry_complete_ms `
-                  -or $null -eq $report.ready_ms -or $report.ready_ms -le 0 `
-                  -or $null -eq $report.process_cpu_ms -or $report.process_cpu_ms -lt 0 `
-                  -or $null -eq $report.total_ms -or $report.total_ms -le 0 `
-                  -or $report.process_peak_memory_bytes -le 0) {
-                throw 'A previous-release comparison run failed complete-model or early-display verification.'
-              }
-              if ($run.mode -eq 'current') { Assert-OptimizedLoadingStages $report }
-            }
-          }
-          # Five samples have an unambiguous third-value median. Recompute the
-          # acceptance values from raw reports instead of trusting summary flags.
-          $previousReady = @($previousRuns | ForEach-Object { [double]$_.report.ready_ms } | Sort-Object)[2]
-          $currentReady = @($currentRuns | ForEach-Object { [double]$_.report.ready_ms } | Sort-Object)[2]
-          $previousFirst = @($previousRuns | ForEach-Object { [double]$_.report.first_frame_ms } | Sort-Object)[2]
-          $currentFirst = @($currentRuns | ForEach-Object { [double]$_.report.first_frame_ms } | Sort-Object)[2]
-          if ($currentReady -gt 0.9 * $previousReady `
-              -or $currentFirst -gt [Math]::Max(1.25 * $previousFirst, $previousFirst + 50.0)) {
-            throw 'Previous-release performance gates failed: require at least 10% faster full-model ready and bounded first-frame latency.'
           }
           $expectedAssets = @(
             "mayo-$($env:RELEASE_TAG)-windows-x64-portable.zip",
@@ -474,25 +423,32 @@ jobs:
           $regression = Get-Content release-output/evidence/regression-passed.json -Raw | ConvertFrom-Json
           $gui = Get-Content release-output/evidence/gui-progressive-passed.json -Raw | ConvertFrom-Json
           $comparison = $gui.previous_release_comparison
-          $timingLine = '同一 Windows runner、同一 64 种零件 / 512 实例 STEP、同一 Mesa 驱动，双方预热后交替执行 5 组空预览缓存测试：完整模型就绪中位数从 {0:N2} ms 降至 {1:N2} ms，缩短 {2:N1}%；首帧中位数 {3:N2} → {4:N2} ms。' -f `
+          $timingLine = '基线 v0.11.0-progressive.3：同一 Windows runner、同一 64 种零件 / 512 实例 STEP、同一 Mesa 驱动，双方预热后交替执行 5 组空预览缓存测试，完整模型软件就绪中位数 {0:N2} → {1:N2} ms，缩短 {2:N1}%；首帧中位数 {3:N2} → {4:N2} ms。' -f `
             $comparison.medians.previous.ready_ms, $comparison.medians.current.ready_ms,
             $comparison.ready_improvement_percent, $comparison.medians.previous.first_frame_ms,
             $comparison.medians.current.first_frame_ms
+          $v5Comparison = $gui.v5_release_comparison
+          $v5TimingLine = '基线 v0.11.0-progressive.5：另 5 组同机交替测试，完整模型软件就绪中位数 {0:N2} → {1:N2} ms，变化 {2:+0.0;-0.0;0.0}%（正值表示更久，负值表示更短）；首帧中位数 {3:N2} → {4:N2} ms。' -f `
+            $v5Comparison.medians.previous.ready_ms, $v5Comparison.medians.current.ready_ms,
+            (100.0 * ($v5Comparison.medians.current.ready_ms / $v5Comparison.medians.previous.ready_ms - 1.0)),
+            $v5Comparison.medians.previous.first_frame_ms, $v5Comparison.medians.current.first_frame_ms
           $notes = @"
           ## Windows 渐进加载版
 
-          本版补充导航立方体、3D 点选与模型树定位/高亮、加载期间工具启用状态的修复；新增真实 Qt 输入与 QTreeWidget 回归测试。保留首次逐件显示、完整模型就绪优化和空顶层产品修复。
-          本版针对 progressive.3 完整模型就绪变慢的问题，优化最终网格与展示流程，保留首次打开时逐件出现的效果。
-          同时修复 STEP 中一个独立、没有几何的顶层产品使整个装配失去逐件预览的问题：没有几何表示且不参与装配关系的空产品不再阻止其余几何产品提前显示；完整导入仍由原 STEPCAF 流程处理。
+          v6 本次更新：增加按 STEP 产品记录的转换耗时与操作阶段诊断，并把逐产品的重复 regularity 工作延后统一处理；移除相机旋转、平移和缩放中的隐式重复 redraw，由既有 Qt 绘制路径完成更新；将预览缓存改为 v2 流式写入和校验读取，分别限制文件、解码内存、队列和单个数据包，并记录无法保存或复用时的具体原因。不降低静态显示精度，完整 STEP 几何仍正常导入。
+
+          继承 progressive.5 已有的导航立方体、3D 点选与模型树定位/高亮、加载期间工具启用状态修复及真实 Qt 输入/QTreeWidget 回归。保留此前首次逐件显示、最终网格与展示流程优化、无限面显示修复，以及独立空顶层产品不再阻止其余装配提前预览的修复；完整导入仍由原 STEPCAF 流程处理。
           加载期间立即写出诊断：若遇到尚不能安全提前显示的结构，记录 [STEP preview fallback] 和原因；涉及具体实体时记录实际 STEP #实体编号，整体条件则明确标记。忽略独立空顶层产品时记录 [STEP preview skipped empty root] 和产品编号。指定 --loading-report 时，诊断路径是在报告路径后追加 .events.jsonl；普通启动时则在应用数据目录的 loading-reports 中，按 UTC 时间、进程号和文档号生成每次加载独立的诊断文件，避免并发打开时覆盖。最终报告的 diagnostic_log 字段指向实际文件。诊断逐条刷新，不必等完整加载报告生成。
           $timingLine
-          此数据衡量该公开合成装配在同一 CI 环境中的变化，工业模型与本机显卡的实际表现仍以实测为准。
+          $v5TimingLine
+          两组数据各自使用明确标注的自定义历史版本作为基线，只衡量公开合成装配在同一 CI 环境中的变化；它们不是官方 Mayo v0.10.0 对照，也不代表真实工业模型的改善比例。工业模型与本机显卡的实际表现仍以实测为准。
 
-          本版将 STEP 首次打开的预览提前到逐件几何转换期间：读取文件后，已完成转换的零件即可显示，后续零件继续在后台转换；保留之前的无限面显示修复。
+          保留首次打开期间逐件显示的行为：读取 STEP 后，已完成转换的零件即可显示，后续零件继续在后台转换。
           STEP 文件解析与首个可显示零件仍需等待；无法安全拆分的结构保留完整转换路径，单个复杂零件的转换也不能被任意切开。实际改善幅度取决于模型。
           初显使用临时轻量网格；完整几何和文档就绪后，切换为用户设置的正常精度和完整属性。
           首个零件显示后，默认启用受限的预览网格工作线程，让后续几何转换与网格计算重叠，并在有足够工作时并行处理多个零件；默认工作线程数按 CPU 自动选择，最多 4 个。
           再次打开相同模型可先显示持久化预览缓存，后台继续恢复完整的精确模型；加载完成后再启用测量和导出。
+          v2 缓存只保存临时显示数据，避免把整套缓存堆成一个大内存块；精确几何仍正常导入。
 
           下载 windows-x64-portable.zip，完整解压后运行 Start-Mayo.cmd。包内 TESTING-zh-CN.txt 提供加载、交互、取消和装配一致性的验证步骤。
           基于 Mayo 0.11.0，Qt 5.15.2、Open CASCADE 7.9.3、MSVC x64 Release。
@@ -506,9 +462,12 @@ jobs:
           并行就绪时间不超过 max(同步预览的 1.5 倍, 同步预览 + 500 ms)。报告同时记录进程 CPU 时间、实际总耗时、平均 CPU 核当量和并行/同步耗时比；较小样例不保证并行更快，CPU 利用率也不承诺固定数值。
           同次运行还检查宽松的调度回退上限：渐进就绪时间不超过 max(旧路径的 4 倍, 旧路径 + 1500 ms)。此检查拦截额外调度等待，不保证所有工业模型加载更快；各阶段计时见 progressive-gui/timing-summary.json。
           本版额外设置相对 progressive.3 的发布硬门槛：5 次完整就绪时间中位数至少降低 10%，首帧中位数不超过 max(前版的 1.25 倍, 前版 + 50 ms)。对照包使用固定 SHA256 校验；每次使用独立空预览缓存，全部比较运行也须通过首次几何转换期间可见与最终 512 实例验证。原始报告及中位数见 progressive-gui/previous-release-comparison/。
+          另保留与用户已测试 progressive.5 的 5 组同机交替对照，完整就绪中位数不超过 max(v5的1.10倍, v5+50ms)，首帧不超过 max(v5的1.25倍, v5+50ms)。这是公开样例上的回退容差，不能替代真实工业模型验证；原始数据见 progressive-gui/v5-release-comparison/。官方 Mayo v0.10.0 是独立基线，不与这些自定义历史版本混称。
+          cold/warm/serial/empty-root 还必须验证 v2 conversion-preview 内容、64种零件/512临时显示实例、完整校验后热命中，以及实际最终模型帧。ready_ms仍表示完整软件状态就绪，final_frame_ms和full_frame_ready_ms单独记录完整模型绘制与二者共同就绪。
           verification.zip 保留测试证据。Mesa 仅用于 CI 图形测试，便携包使用本机显卡驱动；可选 Assimp 插件未启用。
 
           包内 Measure-Mayo.ps1 用于在本机对自己的真实模型采样：LoadOnly 可让两版对同一模型交替执行空预览缓存加载，记录首帧、完整就绪、CPU和内存；Interactive 保留窗口供用户真实旋转、缩放、点击零件，记录应用输入到 OCCT redraw、树逻辑同步和 Qt paint处理的延迟。显示模式、显示器和窗口大小由操作者保持相同；文件与日志只保存在本机，不上传模型。
+          Measure-Mayo.ps1 新增可选 -WarmReopen，在每个冷进程之后用同一缓存再开一个新进程，冷/暖中位数分开汇总且暖样本必须实际命中；默认轮次与行为保持原样。输入事件与去重后的实际绘制帧分开统计，STEP热点计时缺失或未完成时不补0。
           旧版本没有交互trace时明确标记不可用，不用 0ms或合成装配结果代替真实模型实测，也不凭新版单侧采样宣称交互提速比例。操作步骤及指标边界见 TESTING-zh-CN.txt。
 
           这是 mingisrookie/mayo 分支的可下载验证版本，并标记为该仓库的 Latest。工业大装配的实际加载速度和本机交互表现请按包内步骤验证。
