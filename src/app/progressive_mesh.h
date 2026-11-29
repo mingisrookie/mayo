@@ -33,11 +33,14 @@ struct ProgressiveMesh {
     // XDE meshing still uses the user's unchanged full-root quality settings.
     // Intrinsic shape placement is baked into the mesh faces, and occurrence
     // locations remain separate. No geometry from this copy reaches the UI.
+    // Product worker pools pass nullptr progress and inParallel=false to avoid
+    // sharing progress state or nesting OCCT's own face-level parallelism.
     static MeshPreview computeDetached(
         const TopoDS_Shape& shape,
         gsl::span<const TopLoc_Location> instances,
         TaskProgress* progress,
-        const IsCanceled& isCanceled = {}
+        const IsCanceled& isCanceled = {},
+        bool inParallel = true
     );
 
     // Requires exclusive ownership of the source XDE document for the duration

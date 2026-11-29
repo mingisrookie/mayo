@@ -156,6 +156,7 @@ mayo_add_test(
         ${PROJECT_SOURCE_DIR}/src/app/app_ui_state.cpp
         ${PROJECT_SOURCE_DIR}/src/app/brep_meshing.cpp
         ${PROJECT_SOURCE_DIR}/src/app/progressive_mesh.cpp
+        ${PROJECT_SOURCE_DIR}/src/app/preview_mesh_pipeline.cpp
         ${PROJECT_SOURCE_DIR}/src/app/preview_cache.cpp
         ${PROJECT_SOURCE_DIR}/src/app/document_files_watcher.cpp
         ${PROJECT_SOURCE_DIR}/src/app/qstring_utils.cpp

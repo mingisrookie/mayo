@@ -8,11 +8,13 @@
 #include "task_progress.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace Mayo {
 
-OccProgressIndicator::OccProgressIndicator(TaskProgress* progress)
-    : m_progress(progress)
+OccProgressIndicator::OccProgressIndicator(TaskProgress* progress, std::function<bool()> isCanceled)
+    : m_progress(progress),
+      m_isCanceled(std::move(isCanceled))
 {
 #if OCC_VERSION_HEX < OCC_VERSION_CHECK(7, 5, 0)
     this->SetScale(0., 100., 1.);
@@ -51,7 +53,7 @@ bool OccProgressIndicator::Show(const bool /*force*/)
 
 bool OccProgressIndicator::UserBreak()
 {
-    return TaskProgress::isAbortRequested(m_progress);
+    return TaskProgress::isAbortRequested(m_progress) || (m_isCanceled && m_isCanceled());
 }
 
 } // namespace Mayo

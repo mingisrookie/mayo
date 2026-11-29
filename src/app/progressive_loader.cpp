@@ -9,6 +9,7 @@
 #include "app_module_properties.h"
 #include "commands_api.h"
 #include "preview_cache.h"
+#include "preview_mesh_pipeline.h"
 #include "progressive_mesh.h"
 #include "widget_gui_document.h"
 #include "widget_occ_view.h"
@@ -49,6 +50,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <thread>
 #include <type_traits>
 
 #ifdef _WIN32
@@ -72,6 +74,36 @@ double elapsedMs(Clock::time_point from)
 bool environmentOff(const char* name)
 {
     return qEnvironmentVariableIsSet(name) && qEnvironmentVariableIntValue(name) == 0;
+}
+
+std::size_t previewWorkerCount()
+{
+    bool specified = false;
+    const int requested = qEnvironmentVariableIntValue("MAYO_PREVIEW_WORKERS", &specified);
+    if (specified)
+        return std::size_t(std::clamp(requested, 0, 8));
+    const unsigned cores = std::thread::hardware_concurrency();
+    // Leave one core for STEP conversion/UI and bound detached BRep memory.
+    return cores == 1 ? 0 : std::min(4u, cores > 1 ? cores - 1 : 2u);
+}
+
+double processCpuTimeMs()
+{
+#ifdef _WIN32
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        const auto ticks = [](FILETIME value) {
+            return (std::uint64_t(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+        };
+        return double(ticks(kernel) + ticks(user)) / 10000.;
+    }
+#else
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0)
+        return 1000. * (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+                + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000.;
+#endif
+    return 0.;
 }
 
 QString loadingTr(const char* source)
@@ -169,6 +201,7 @@ struct LoadingSession {
     std::atomic<std::size_t> geometryTotal{0};
     std::atomic<std::size_t> geometryCompleted{0};
     std::atomic<double> geometryCompleteMs{-1.};
+    std::atomic<std::size_t> meshJobsBeforeGeometryComplete{0};
     bool firstFrameRendered = false; // Protected by mutex, acknowledged by the UI.
     bool success = false;
     bool cacheHit = false;
@@ -183,6 +216,8 @@ struct LoadingSession {
     double queueWaitMs = 0.;
     double firstFrameWaitMs = 0.;
     double conversionPreviewMs = 0.;
+    PreviewMeshPipeline::Statistics meshStatistics;
+    double cpuStartMs = processCpuTimeMs();
     double workerMs = 0.;
     std::size_t products = 0;
     std::size_t triangles = 0;
@@ -194,20 +229,25 @@ struct LoadingSession {
         changed.notify_all();
     }
 
-    bool enqueue(PreviewPtr preview, TaskProgress* progress) {
+    bool enqueue(PreviewPtr preview, TaskProgress* progress,
+                 const PreviewMeshPipeline::IsCanceled& otherCanceled = {}) {
         std::unique_lock<std::mutex> lock(mutex);
+        const auto shouldCancel = [&] {
+            return canceled || TaskProgress::isAbortRequested(progress)
+                    || (otherCanceled && otherCanceled());
+        };
         constexpr std::size_t byteLimit = 32 * 1024 * 1024;
         // One oversized product is allowed on an otherwise empty queue so a
         // complex single part cannot deadlock waiting for impossible capacity.
         while (!previews.empty() && (previews.size() >= 64
                 || queuedBytes + preview->estimatedBytes > byteLimit)) {
-            if (canceled || TaskProgress::isAbortRequested(progress))
+            if (shouldCancel())
                 return false;
             const auto waitStart = Clock::now();
             changed.wait_for(lock, std::chrono::milliseconds(20));
             queueWaitMs += elapsedMs(waitStart);
         }
-        if (canceled || TaskProgress::isAbortRequested(progress))
+        if (shouldCancel())
             return false;
         queuedBytes += preview->estimatedBytes;
         peakQueuedBytes = std::max(peakQueuedBytes, queuedBytes);
@@ -348,6 +388,7 @@ public:
         const auto session = m_session;
         const bool progressive = m_progressive;
         const bool cacheEnabled = m_cacheEnabled && params->format == IO::Format_STEP;
+        const std::size_t meshWorkers = previewWorkerCount();
         m_taskId = context->taskMgr()->newTask([=](TaskProgress* progress) {
             const auto canceled = [=] { return session->canceled.load() || progress->isAbortRequested(); };
             std::vector<PreviewPtr> cacheContents;
@@ -376,6 +417,35 @@ public:
                     session->cacheReadMs = elapsedMs(readStart);
                 }
                 if (!canceled()) {
+                    // Scope the pool inside the import: on every failure path it
+                    // cancels and joins before callbacks/progress captures expire.
+                    std::unique_ptr<PreviewMeshPipeline> meshPipeline;
+                    std::uint64_t nextPreviewId = 0;
+                    bool firstPartialFrame = false;
+                    const auto publishConverted = [=](MeshPreview&& preview,
+                            const PreviewMeshPipeline::IsCanceled& meshCanceled) {
+                        if (meshCanceled())
+                            return false;
+                        if (preview.shape.IsNull())
+                            return true;
+                        {
+                            std::lock_guard<std::mutex> lock(session->mutex);
+                            ++session->products;
+                            session->triangles += preview.triangleCount;
+                            session->instances += preview.instances.size();
+                        }
+                        auto packet = std::make_shared<const MeshPreview>(std::move(preview));
+                        return session->enqueue(std::move(packet), progress, meshCanceled);
+                    };
+                    const auto finishPreviewWork = [&] {
+                        if (!meshPipeline)
+                            return true;
+                        const bool ok = meshPipeline->finish();
+                        session->meshStatistics = meshPipeline->statistics();
+                        session->conversionPreviewMs += session->meshStatistics.computeMs;
+                        meshPipeline.reset();
+                        return ok;
+                    };
                     IO::Reader::PartialShapeCallback partialShape;
                     IO::Reader::GeometryProgressCallback geometryProgress;
                     if (progressive && !session->cacheHit) {
@@ -388,23 +458,40 @@ public:
                         partialShape = [&](IO::Reader::PartialShape&& part) {
                             if (canceled())
                                 return false;
-                            const auto previewStart = Clock::now();
-                            TaskProgress previewProgress(progress, 0., "Displaying converted part");
-                            MeshPreview preview = ProgressiveMesh::computeDetached(
-                                part.shape, part.instances, &previewProgress, canceled);
-                            session->conversionPreviewMs += elapsedMs(previewStart);
-                            if (canceled())
-                                return false;
-                            if (preview.shape.IsNull())
-                                return true;
-
-                            preview.productId = ++session->products;
-                            session->triangles += preview.triangleCount;
-                            session->instances += preview.instances.size();
-                            auto packet = std::make_shared<const MeshPreview>(std::move(preview));
-                            if (!session->enqueue(std::move(packet), progress))
-                                return false;
-                            return session->products != 1 || session->awaitFirstFrame(progress);
+                            const auto id = ++nextPreviewId;
+                            const bool pooled = firstPartialFrame;
+                            auto job = [part = std::move(part), id, pooled, session, meshWorkers](
+                                    const PreviewMeshPipeline::IsCanceled& meshCanceled) mutable {
+                                if (pooled && session->geometryCompleteMs.load() < 0.)
+                                    session->meshJobsBeforeGeometryComplete.fetch_add(1);
+                                // Each worker owns a deep copy; never share TaskProgress
+                                // mutations or nest OCCT face-level worker pools here.
+                                // The first/serial product can use OCCT's own parallel
+                                // mesher while no background product workers exist.
+                                MeshPreview preview = ProgressiveMesh::computeDetached(
+                                    part.shape, part.instances, nullptr, meshCanceled,
+                                    !pooled || meshWorkers == 0);
+                                preview.productId = id;
+                                part = {}; // Release copied BRep before display-queue waits.
+                                return preview;
+                            };
+                            if (!firstPartialFrame) {
+                                const auto previewStart = Clock::now();
+                                MeshPreview preview = job(canceled);
+                                session->conversionPreviewMs += elapsedMs(previewStart);
+                                const bool visible = !preview.shape.IsNull();
+                                if (!publishConverted(std::move(preview), canceled))
+                                    return false;
+                                if (!visible)
+                                    return true;
+                                firstPartialFrame = true;
+                                return session->awaitFirstFrame(progress);
+                            }
+                            if (!meshPipeline) {
+                                meshPipeline = std::make_unique<PreviewMeshPipeline>(meshWorkers,
+                                    std::max(std::size_t(1), meshWorkers), publishConverted, canceled);
+                            }
+                            return meshPipeline->submit(std::move(job));
                         };
                     }
                     session->success = io->importInDocument(IO::System::ArgsImport()
@@ -419,6 +506,10 @@ public:
                             session->stageMs[std::size_t(stage)] += ms;
                         })
                         .setTransferCompleted([&](const NCollection_Sequence<TDF_Label>& labels, const IO::Reader& reader) {
+                            if (!finishPreviewWork()) {
+                                session->cancel();
+                                return;
+                            }
                             selfContained = reader.isSelfContained();
                             Bnd_Box bounds;
                             for (const TDF_Label& label : labels) {
@@ -470,6 +561,11 @@ public:
                             session->entities = labels;
                         })
                     );
+                    if (meshPipeline) {
+                        if (!session->success)
+                            meshPipeline->cancel();
+                        finishPreviewWork();
+                    }
                 }
                 if (session->success && selfContained && cacheAdmissible && !session->cacheHit
                         && !cacheKey.isEmpty() && !cacheContents.empty() && !canceled()) {
@@ -676,6 +772,15 @@ private:
         json["preview_queue_wait_ms"] = m_session->queueWaitMs;
         json["first_frame_handoff_ms"] = m_session->firstFrameWaitMs;
         json["conversion_preview_ms"] = m_session->conversionPreviewMs;
+        const auto& meshStats = m_session->meshStatistics;
+        json["preview_worker_count"] = double(meshStats.workerCount);
+        json["preview_max_inflight_jobs"] = double(meshStats.maxInFlight);
+        json["preview_peak_active_jobs"] = double(meshStats.peakActive);
+        json["preview_peak_inflight_jobs"] = double(meshStats.peakInFlight);
+        json["preview_mesh_jobs"] = double(meshStats.completed);
+        json["preview_mesh_jobs_before_geometry_complete"] =
+                double(m_session->meshJobsBeforeGeometryComplete.load());
+        json["preview_pipeline_wait_ms"] = meshStats.submitWaitMs;
         json["geometry_total_products"] = double(m_session->geometryTotal.load());
         json["geometry_completed_at_first_frame"] = double(m_geometryCompletedAtFirstFrame);
         const double geometryCompleteMs = m_session->geometryCompleteMs.load();
@@ -691,6 +796,7 @@ private:
         json["tree_publish_ms"] = m_treePublishMs;
         json["max_ui_batch_ms"] = m_maxUiBatchMs;
         json["total_ms"] = elapsedMs(m_session->start);
+        json["process_cpu_ms"] = std::max(0., processCpuTimeMs() - m_session->cpuStartMs);
         json["preview_products"] = double(m_session->products);
         json["preview_instances"] = double(m_guiDoc->previewDisplayedCount());
         json["exact_instances"] = double(m_guiDoc->finalMappedCount());

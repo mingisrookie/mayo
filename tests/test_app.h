@@ -26,6 +26,17 @@ private slots:
     void ProgressiveMesh_cancel_test();
     void ProgressiveMesh_faceStyles_test();
     void ProgressiveMesh_infiniteBounds_test();
+    void PreviewMeshPipeline_overlapAndBounds_test();
+    void PreviewMeshPipeline_cancelJoins_test();
+    void PreviewMeshPipeline_cancelBlockedPublication_test();
+    void PreviewMeshPipeline_exceptionJoins_test();
+    void PreviewMeshPipeline_exceptionJoins_test_data();
+    void PreviewMeshPipeline_publishReject_test();
+    void PreviewMeshPipeline_destructorJoins_test();
+    void PreviewMeshPipeline_destructorJoins_test_data();
+    void PreviewMeshPipeline_cancelDuringMeshing_test();
+    void PreviewMeshPipeline_meshSnapshots_test();
+    void PreviewMeshPipeline_synchronous_test();
     void PreviewCache_roundTrip_test();
     void PreviewCache_invalidPayload_test();
     void PreviewCache_cancel_test();

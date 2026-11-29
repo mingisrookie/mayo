@@ -14,6 +14,7 @@
 #include <TopoDS_Face.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
+#include <functional>
 #include <string>
 
 namespace Mayo {
@@ -75,7 +76,8 @@ struct BRepUtils {
     static void computeMesh(
             const TopoDS_Shape& shape,
             const OccBRepMeshParameters& params,
-            TaskProgress* progress = nullptr
+            TaskProgress* progress = nullptr,
+            const std::function<bool()>& isCanceled = {}
     );
 };
 

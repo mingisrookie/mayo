@@ -101,7 +101,8 @@ void BRepMeshingUtils::compute(
 }
 
 void BRepMeshingUtils::compute(
-        const TopoDS_Shape& shape, const OccBRepMeshParameters& params, TaskProgress* progress)
+        const TopoDS_Shape& shape, const OccBRepMeshParameters& params, TaskProgress* progress,
+        const std::function<bool()>& isCanceled)
 {
 
     // NOTE BRepMesh_IncrementalMesh may go to infinite loop on degenerated cases(eg compound shape
@@ -111,7 +112,7 @@ void BRepMeshingUtils::compute(
         return BRepUtils::anySubShape(shape, shapeType, [](const TopoDS_Shape&) { return true; });
     };
     if (containsSubShape(TopAbs_EDGE) || containsSubShape(TopAbs_FACE))
-        BRepUtils::computeMesh(shape, params, progress);
+        BRepUtils::computeMesh(shape, params, progress, isCanceled);
 }
 
 void BRepMeshingUtils::compute(

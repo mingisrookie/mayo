@@ -250,10 +250,18 @@ void TestGraphics::GuiDocument_progressiveCameraFitOnce_test()
 void TestGraphics::GuiDocument_progressiveFinalBounds_test()
 {
     ProgressiveFixture fixture;
+    // The real controller supplies known bounds with each detached snapshot.
+    // A synthetic AIS object without a native window need not have a computed
+    // presentation bounding box before its first paint.
+    Bnd_Box partialBounds;
+    partialBounds.Add(gp_Pnt(0, 0, 0));
+    partialBounds.Add(gp_Pnt(10, 10, 0));
+    fixture.guiDoc->setProgressiveViewBounds(partialBounds);
     fixture.guiDoc->addMeshPreview(makeTrianglePreview(1));
     fixture.guiDoc->processPendingMappings(1000., 1);
     const auto camera = fixture.guiDoc->v3dView()->Camera();
     const double partialScale = camera->Scale();
+    QVERIFY(partialScale < 100.);
     Bnd_Box completeBounds;
     completeBounds.Add(gp_Pnt(0, 0, 0));
     completeBounds.Add(gp_Pnt(1000, 1000, 1000));

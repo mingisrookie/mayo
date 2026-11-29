@@ -5,6 +5,7 @@
 
 #include "brep_utils.h"
 
+#include "task_progress.h"
 #include "tkernel_utils.h"
 #if OCC_VERSION_HEX >= 0x070500
 #  include "occ_progress_indicator.h"
@@ -111,11 +112,15 @@ bool BRepUtils::isGeometric(const TopoDS_Face& face)
 void BRepUtils::computeMesh(
         const TopoDS_Shape& shape,
         const OccBRepMeshParameters& params,
-        [[maybe_unused]]TaskProgress* progress
+        TaskProgress* progress,
+        const std::function<bool()>& isCanceled
     )
 {
+    if (TaskProgress::isAbortRequested(progress) || (isCanceled && isCanceled()))
+        return;
+
 #if OCC_VERSION_HEX >= 0x070500
-    auto indicator = makeOccHandle<OccProgressIndicator>(progress);
+    auto indicator = makeOccHandle<OccProgressIndicator>(progress, isCanceled);
     [[maybe_unused]]BRepMesh_IncrementalMesh mesher(shape, params, TKernelUtils::start(indicator));
 #else
     [[maybe_unused]]BRepMesh_IncrementalMesh mesher(shape, params);

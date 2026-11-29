@@ -410,7 +410,8 @@ MeshPreview ProgressiveMesh::computeDetached(
         const TopoDS_Shape& shape,
         gsl::span<const TopLoc_Location> instances,
         TaskProgress* progress,
-        const IsCanceled& isCanceled)
+        const IsCanceled& isCanceled,
+        bool inParallel)
 {
     MeshPreview preview;
     const std::function<bool()> canceled = [&] {
@@ -444,7 +445,9 @@ MeshPreview ProgressiveMesh::computeDetached(
 
     BRepMeshingOptions previewOptions;
     previewOptions.quality = BRepMeshingOptions::Quality::VeryCoarse;
-    BRepMeshingUtils::compute(meshShape, previewOptions, progress);
+    OccBRepMeshParameters parameters = BRepMeshingUtils::parameters(meshShape, previewOptions);
+    parameters.InParallel = inParallel;
+    BRepMeshingUtils::compute(meshShape, parameters, progress, canceled);
     if (canceled())
         return {};
 
@@ -504,7 +507,7 @@ ProgressiveMesh::Result ProgressiveMesh::compute(
         {
             continue;
         }
-        BRepMeshingUtils::compute(product.shape, parameters, &partProgress);
+        BRepMeshingUtils::compute(product.shape, parameters, &partProgress, canceled);
         if (canceled())
             return Result::Aborted;
 

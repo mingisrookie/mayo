@@ -106,6 +106,31 @@ function Read-VerifiedLoadingReport([string]$Path, [long]$ExpectedInstances, [bo
     return $report
 }
 
+function Assert-VerifiedPreviewConcurrency($Report, [bool]$Serial) {
+    $workers = [long]$Report.preview_worker_count
+    if (($Serial -and $workers -ne 0) -or (!$Serial -and ($workers -lt 1 -or $workers -gt 4))) {
+        throw 'Unexpected preview mesh worker configuration.'
+    }
+    $activeLimit = [Math]::Max(1, $workers)
+    if ($Report.preview_peak_active_jobs -lt 1 -or $Report.preview_peak_active_jobs -gt $activeLimit `
+        -or $Report.preview_max_inflight_jobs -lt 1 -or $Report.preview_max_inflight_jobs -gt $activeLimit `
+        -or $Report.preview_peak_inflight_jobs -lt $Report.preview_peak_active_jobs `
+        -or $Report.preview_peak_inflight_jobs -gt $Report.preview_max_inflight_jobs `
+        -or $Report.preview_mesh_jobs -ne ($Report.geometry_total_products - 1) `
+        -or $Report.preview_mesh_jobs_before_geometry_complete -le 0 `
+        -or $Report.preview_mesh_jobs_before_geometry_complete -gt $Report.preview_mesh_jobs `
+        -or $null -eq $Report.preview_pipeline_wait_ms -or $Report.preview_pipeline_wait_ms -lt 0 `
+        -or $Report.ready_ms -le 0) {
+        throw "Preview mesh execution check failed: workers=$workers; active=$($Report.preview_peak_active_jobs); inflight=$($Report.preview_peak_inflight_jobs)/$($Report.preview_max_inflight_jobs); pooled jobs=$($Report.preview_mesh_jobs); early starts=$($Report.preview_mesh_jobs_before_geometry_complete); ready=$($Report.ready_ms) ms."
+    }
+    # Active counts cover the compute call only, excluding publication waits.
+    # This proves real concurrent mesh computation when multiple workers exist.
+    # The first product is synchronous before the pool starts, hence total - 1 jobs.
+    if (!$Serial -and $workers -gt 1 -and $Report.preview_peak_active_jobs -le 1) {
+        throw "Configured $workers preview workers but compute peak was $($Report.preview_peak_active_jobs); mesh compute sum=$($Report.conversion_preview_ms) ms, pipeline wait=$($Report.preview_pipeline_wait_ms) ms."
+    }
+}
+
 function Get-CmakeString([string]$Name) {
     $text = Get-Content (Join-Path $build 'OpenCascadeWin_env.cmake') -Raw
     $match = [regex]::Match($text, '(?m)^set\(' + [regex]::Escape($Name) + ' "([^"]+)"\)\s*$')
@@ -169,6 +194,7 @@ if ($Phase -eq 'Test') {
         MAYO_PREVIEW_CACHE_DIR = $cacheDirectory
         MAYO_PREVIEW_CACHE = '1'
         MAYO_PROGRESSIVE_LOADING = '1'
+        MAYO_PREVIEW_WORKERS = $null
     }
     foreach ($key in $resourceMap.Keys) { $environment[$key] = Join-Path $resources $resourceMap[$key] }
     try {
@@ -232,6 +258,26 @@ if ($Phase -eq 'Test') {
             if ($mode -eq 'cold') { $coldReport = $verified }
             else { $warmReport = $verified }
         }
+        # Compare automatic preview workers with the synchronous control using
+        # the same STEP fixture and a separate empty preview cache. The default
+        # cold run remains the first process, so this does not warm its cache.
+        $serialCacheDirectory = Join-Path $output 'gui-preview-cache-serial'
+        if (Test-Path $serialCacheDirectory) { throw 'Serial verification requires a fresh preview cache.' }
+        New-Item $serialCacheDirectory -ItemType Directory | Out-Null
+        $serialPath = Join-Path $guiEvidence 'serial.json'
+        try {
+            $env:MAYO_PREVIEW_WORKERS = '0'
+            $env:MAYO_PREVIEW_CACHE_DIR = $serialCacheDirectory
+            Invoke-GuiLogged (Join-Path $bin 'mayo.exe') @('--loading-report', $serialPath,
+                '--quit-after-load', $progressiveSample) (Join-Path $guiEvidence 'serial.log')
+        }
+        finally {
+            $env:MAYO_PREVIEW_WORKERS = $null
+            $env:MAYO_PREVIEW_CACHE_DIR = $cacheDirectory
+        }
+        $serialReport = Read-VerifiedLoadingReport $serialPath $fixture.instances $false $fixture.products
+        Assert-VerifiedPreviewConcurrency $coldReport $false
+        Assert-VerifiedPreviewConcurrency $serialReport $true
         # Keep the legacy loading path as an end-to-end timing control. Its
         # exact_instances counter is not a progressive counter.
         $legacyPath = Join-Path $guiEvidence 'legacy.json'
@@ -251,13 +297,22 @@ if ($Phase -eq 'Test') {
         # allows substantial progressive overhead and normal runner variation.
         $readyLimit = [Math]::Max(4.0 * [double]$legacyReport.ready_ms,
             [double]$legacyReport.ready_ms + 1500.0)
+        $parallelReadyLimit = [Math]::Max(1.5 * [double]$serialReport.ready_ms,
+            [double]$serialReport.ready_ms + 500.0)
+        $parallelReadyRatio = [double]$coldReport.ready_ms / [double]$serialReport.ready_ms
         $timings = @()
         foreach ($entry in @(
             @{ Name = 'cold'; Report = $coldReport },
             @{ Name = 'warm'; Report = $warmReport },
+            @{ Name = 'serial'; Report = $serialReport },
             @{ Name = 'legacy'; Report = $legacyReport }
         )) {
             $report = $entry.Report
+            if ($null -eq $report.process_cpu_ms -or $report.process_cpu_ms -lt 0 `
+                -or $null -eq $report.total_ms -or $report.total_ms -le 0) {
+                throw "Invalid process CPU/wall measurements: $($entry.Name)"
+            }
+            $cpuCores = [double]$report.process_cpu_ms / [double]$report.total_ms
             $timings += [pscustomobject]@{
                 mode = $entry.Name; first_frame_ms = $report.first_frame_ms
                 geometry_complete_ms = $report.geometry_complete_ms
@@ -266,6 +321,15 @@ if ($Phase -eq 'Test') {
                 first_frame_before_geometry_complete = $report.first_frame_before_geometry_complete
                 conversion_preview_ms = $report.conversion_preview_ms
                 first_frame_handoff_ms = $report.first_frame_handoff_ms
+                preview_worker_count = $report.preview_worker_count
+                preview_peak_active_jobs = $report.preview_peak_active_jobs
+                preview_max_inflight_jobs = $report.preview_max_inflight_jobs
+                preview_peak_inflight_jobs = $report.preview_peak_inflight_jobs
+                preview_mesh_jobs = $report.preview_mesh_jobs
+                preview_mesh_jobs_before_geometry_complete = $report.preview_mesh_jobs_before_geometry_complete
+                preview_pipeline_wait_ms = $report.preview_pipeline_wait_ms
+                process_cpu_ms = $report.process_cpu_ms
+                average_cpu_core_equivalents = $cpuCores
                 ready_ms = $report.ready_ms; total_ms = $report.total_ms
                 worker_complete_ms = $report.worker_complete_ms
                 max_ui_batch_ms = $report.max_ui_batch_ms
@@ -275,25 +339,43 @@ if ($Phase -eq 'Test') {
             Write-Host ('GUI {0}: first frame {1:N2} ms; ready {2:N2} ms; worker {3:N2} ms; max UI batch {4:N2} ms; queue wait {5:N2} ms; peak memory {6:N1} MiB' -f `
                 $entry.Name, $report.first_frame_ms, $report.ready_ms, $report.worker_complete_ms,
                 $report.max_ui_batch_ms, $report.preview_queue_wait_ms, ([double]$report.process_peak_memory_bytes / 1MB))
+            Write-Host ('GUI {0} CPU/parallelism: CPU {1:N2} ms; wall {2:N2} ms; average cores {3:N2}; preview workers {4}; peak computing {5}; peak inflight {6}/{7}; mesh jobs {8}; starts before geometry complete {9}; pipeline wait {10:N2} ms.' -f `
+                $entry.Name, $report.process_cpu_ms, $report.total_ms, $cpuCores,
+                $report.preview_worker_count, $report.preview_peak_active_jobs,
+                $report.preview_peak_inflight_jobs, $report.preview_max_inflight_jobs,
+                $report.preview_mesh_jobs, $report.preview_mesh_jobs_before_geometry_complete, $report.preview_pipeline_wait_ms)
         }
         Write-Host ('Cold first-open geometry gate: actual first frame {0:N2} ms; geometry complete {1:N2} ms; converted products at first frame {2}/{3}.' -f `
             $coldReport.first_frame_ms, $coldReport.geometry_complete_ms,
             $coldReport.geometry_completed_at_first_frame, $coldReport.geometry_total_products)
         Write-Host ('Scheduler regression limit for each progressive run: {0:N2} ms = max(4 * legacy ready, legacy ready + 1500 ms).' -f $readyLimit)
+        Write-Host ('Default workers / synchronous ready ratio: {0:N3}; default ready limit {1:N2} ms = max(1.5 * serial ready, serial ready + 500 ms).' -f `
+            $parallelReadyRatio, $parallelReadyLimit)
         @{
             commit = $commit; tag = $ReleaseTag; results = $timings
             scheduler_ready_limit_ms = $readyLimit
             guard = 'ready <= max(4 * legacy.ready_ms, legacy.ready_ms + 1500 ms)'
+            parallel_ready_limit_ms = $parallelReadyLimit
+            parallel_to_serial_ready_ratio = $parallelReadyRatio
+            parallel_guard = 'cold.ready_ms <= max(1.5 * serial.ready_ms, serial.ready_ms + 500 ms)'
+            runner_logical_processors = [int]$env:NUMBER_OF_PROCESSORS
         } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $guiEvidence 'timing-summary.json') -Encoding utf8
-        foreach ($entry in @(@{ Name = 'cold'; Report = $coldReport }, @{ Name = 'warm'; Report = $warmReport })) {
+        foreach ($entry in @(@{ Name = 'cold'; Report = $coldReport }, @{ Name = 'warm'; Report = $warmReport },
+            @{ Name = 'serial'; Report = $serialReport })) {
             if ([double]$entry.Report.ready_ms -gt $readyLimit) {
                 throw "GUI $($entry.Name) loading exceeded the loose same-run scheduler regression limit ($($entry.Report.ready_ms) ms > $readyLimit ms)."
             }
         }
+        if ([double]$coldReport.ready_ms -gt $parallelReadyLimit) {
+            throw "Default preview workers exceeded the same-run synchronous control limit ($($coldReport.ready_ms) ms > $parallelReadyLimit ms)."
+        }
         @{
             commit = $commit; tag = $ReleaseTag; fixture = $fixture
-            cold = $coldReport; warm = $warmReport; legacy = $legacyReport
+            cold = $coldReport; warm = $warmReport; serial = $serialReport; legacy = $legacyReport
             cold_geometry_progress_passed = $true
+            preview_concurrency_passed = $true; parallel_guard_passed = $true
+            parallel_ready_limit_ms = $parallelReadyLimit
+            parallel_to_serial_ready_ratio = $parallelReadyRatio
             scheduler_guard_passed = $true; scheduler_ready_limit_ms = $readyLimit
             graphics_test_driver = 'Mesa 26.1.7 (CI only, excluded from portable package)'
         } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $evidence 'gui-progressive-passed.json') -Encoding utf8
@@ -338,11 +420,18 @@ $guiProofPath = Join-Path $evidence 'gui-progressive-passed.json'
 if (!(Test-Path $guiProofPath)) { throw 'The actual GUI cold/warm loading checks did not pass.' }
 $guiProof = Get-Content $guiProofPath -Raw | ConvertFrom-Json
 if ($guiProof.commit -ne $commit -or $guiProof.tag -ne $ReleaseTag -or $guiProof.fixture.instances -ne 512 `
-    -or !$guiProof.cold_geometry_progress_passed -or !$guiProof.scheduler_guard_passed) {
+    -or !$guiProof.cold_geometry_progress_passed -or !$guiProof.scheduler_guard_passed `
+    -or !$guiProof.preview_concurrency_passed -or !$guiProof.parallel_guard_passed) {
     throw 'GUI evidence does not match this source revision and release tag.'
 }
-Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/cold.json') 512 $false 64 | Out-Null
+$coldReport = Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/cold.json') 512 $false 64
 Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/warm.json') 512 $true 64 | Out-Null
+$serialReport = Read-VerifiedLoadingReport (Join-Path $evidence 'progressive-gui/serial.json') 512 $false 64
+Assert-VerifiedPreviewConcurrency $coldReport $false
+Assert-VerifiedPreviewConcurrency $serialReport $true
+if ($coldReport.ready_ms -gt [Math]::Max(1.5 * [double]$serialReport.ready_ms, [double]$serialReport.ready_ms + 500.0)) {
+    throw 'The parallel/synchronous timing comparison did not pass.'
+}
 
 $packageName = "mayo-$ReleaseTag-windows-x64-portable"
 $stage = Join-Path $output $packageName
@@ -436,6 +525,8 @@ Mayo $ReleaseTag — Windows x64 渐进加载版
    完成后，已经转换好的零件应在后续零件仍转换时陆续出现，无需等整份装配完成转换。
    文件解析与首个可显示零件仍需等待；单个复杂零件及无法安全拆分的结构仍有等待阶段。
    初显使用临时轻量网格；完整几何和文档就绪后，切换为用户设置的正常精度和完整属性。
+   首个零件显示后，程序按 CPU 自动选择预览网格工作线程，最多 4 个；后续转换和
+   网格计算可重叠，多余工作不会无限堆积。CPU 占用和速度改善仍取决于模型。
 3. 加载过程中转动、缩放模型；观察画面是否响应，相机是否被后续零件反复拉回。
    检查取消、关闭当前文档以及再次打开模型；取消加载应关闭未完成的文档。
 4. 加载完成后，比较零件数量、装配层级、实例位置、颜色、显隐、面/边拾取与测量。
@@ -462,9 +553,18 @@ progressive-gui 记录实际 mayo.exe 对合成装配的首次/再次加载：�
 少于总数；报告字段为 first_frame_before_geometry_complete、geometry_complete_ms、
 geometry_total_products 和 geometry_completed_at_first_frame。仅在网格化结束前显示不算通过。
 均在后台任务完成前捕获实际预览首帧，首次保存预览缓存、再次命中缓存。
+serial.json 使用独立空缓存和 MAYO_PREVIEW_WORKERS=0，记录关闭预览并发后的同步对照，
+也必须在全部几何转换完成前显示首帧，并最终完成 512 个实例。
+默认配置超过 1 个网格工作线程时，自动验证要求实际计算重叠，而不只是创建了多个线程。
+preview_peak_active_jobs 记录同时计算的峰值；preview_peak_inflight_jobs 受
+preview_max_inflight_jobs 限制。preview_mesh_jobs 只计首个同步零件之后的任务，样例为 63 个。
 legacy.json 记录关闭渐进加载后的完整加载对照；该模式不填充渐进显示的实例计数。
 timing-summary.json 记录同次运行的耗时对照。自动检查使用宽松的调度回退上限：
 每次渐进加载的就绪时间不超过 max(旧路径的 4 倍, 旧路径 + 1500 ms)。
+默认并发就绪时间也不超过 max(同步预览的 1.5 倍, 同步预览 + 500 ms)。
+process_cpu_ms 与 total_ms 使用相同测量区间；两者之比表示平均 CPU 核当量，
+例如 2.0 表示平均约两个逻辑 CPU 的工作量，不等于整机 CPU 使用百分比。
+conversion_preview_ms 是网格计算时长的总和，并发时可能大于实际经过的时间。
 这用于拦截额外等待，不保证渐进模式总耗时更短，也不保证工业模型取得相同表现。
 CI 图形验证使用 Mesa；本便携包不含 Mesa opengl32.dll，使用机器的显卡驱动。
 package-smoke-passed.json 记录在独立打包目录中执行的 CLI 系统信息与 STEP→BREP 检查。
@@ -482,6 +582,7 @@ package-smoke-passed.json 记录在独立打包目录中执行的 CLI 系统信�
     assimp = $false; mesa_bundled = $false; ctest_count = $regression.ctest_passed
     feature = 'progressive-loading'; mesh_quality = 'configured final quality'
     conversion_preview_quality = 'temporary VeryCoarse detached mesh'
+    preview_worker_default = 'up to 4, reserve one core; single-core uses synchronous mode'
 } | ConvertTo-Json | Set-Content (Join-Path $stage 'BUILD-INFO.json') -Encoding utf8
 
 # Validate the actual package with no Qt/OCCT development directories on PATH,

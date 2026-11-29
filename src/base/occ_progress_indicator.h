@@ -7,6 +7,7 @@
 
 #include "tkernel_utils.h"
 #include <Message_ProgressIndicator.hxx>
+#include <functional>
 
 namespace Mayo {
 
@@ -15,7 +16,9 @@ class TaskProgress;
 // Provides implementation of OpenCascade-based progress indicator around Mayo::TaskProgress
 class OccProgressIndicator : public Message_ProgressIndicator {
 public:
-    explicit OccProgressIndicator(TaskProgress* progress);
+    // The optional cancellation predicate may be queried by OCCT worker
+    // threads. It must be thread-safe and must not mutate TaskProgress.
+    explicit OccProgressIndicator(TaskProgress* progress, std::function<bool()> isCanceled = {});
 
     bool UserBreak() override;
 
@@ -27,6 +30,7 @@ public:
 
 private:
     TaskProgress* m_progress = nullptr;
+    std::function<bool()> m_isCanceled;
     const char* m_lastStepName = nullptr;
     int m_lastProgress = -1;
 };

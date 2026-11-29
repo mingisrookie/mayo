@@ -249,7 +249,7 @@ jobs:
             }
           }
           if (!$smoke.isolated_runtime -or $smoke.mesa_bundled) { throw 'Package smoke test did not pass.' }
-          foreach ($mode in @('cold', 'warm')) {
+          foreach ($mode in @('cold', 'warm', 'serial')) {
             $report = $gui.$mode
             if ($report.status -ne 'complete' -or !$report.progressive -or $report.exact_instances -ne 512 `
                 -or $report.preview_instances -le 0 -or $null -eq $report.first_frame_ms `
@@ -258,23 +258,54 @@ jobs:
             }
           }
           if ($gui.cold.preview_cache_hit -or !$gui.cold.preview_cache_saved -or !$gui.warm.preview_cache_hit `
+              -or $gui.serial.preview_cache_hit -or !$gui.serial.preview_cache_saved `
               -or $gui.legacy.status -ne 'complete' -or $gui.legacy.progressive) {
             throw 'GUI cache reuse or legacy loading control did not pass.'
           }
           # A first frame before meshing/worker completion is insufficient: the
           # cold run must display real geometry while later products still await
           # geometric conversion, without using a persisted preview.
-          $cold = $gui.cold
-          if (!$gui.cold_geometry_progress_passed -or !$cold.first_frame_before_geometry_complete `
-              -or $gui.fixture.products -ne 64 -or $cold.geometry_total_products -ne $gui.fixture.products `
-              -or $null -eq $cold.geometry_completed_at_first_frame -or $cold.geometry_completed_at_first_frame -le 0 `
-              -or $cold.geometry_completed_at_first_frame -ge $cold.geometry_total_products `
-              -or $null -eq $cold.geometry_complete_ms -or $cold.geometry_complete_ms -le $cold.first_frame_ms) {
-            throw 'Cold first-open geometry conversion was complete before the actual first model frame.'
+          foreach ($mode in @('cold', 'serial')) {
+            $report = $gui.$mode
+            if (!$gui.cold_geometry_progress_passed -or !$report.first_frame_before_geometry_complete `
+                -or $gui.fixture.products -ne 64 -or $report.geometry_total_products -ne $gui.fixture.products `
+                -or $null -eq $report.geometry_completed_at_first_frame -or $report.geometry_completed_at_first_frame -le 0 `
+                -or $report.geometry_completed_at_first_frame -ge $report.geometry_total_products `
+                -or $null -eq $report.geometry_complete_ms -or $report.geometry_complete_ms -le $report.first_frame_ms) {
+              throw "Cold first-open geometry verification failed: $mode"
+            }
+            $workers = [long]$report.preview_worker_count
+            $serial = $mode -eq 'serial'
+            $limit = [Math]::Max(1, $workers)
+            if (($serial -and $workers -ne 0) -or (!$serial -and ($workers -lt 1 -or $workers -gt 4)) `
+                -or $report.preview_peak_active_jobs -lt 1 -or $report.preview_peak_active_jobs -gt $limit `
+                -or $report.preview_max_inflight_jobs -lt 1 -or $report.preview_max_inflight_jobs -gt $limit `
+                -or $report.preview_peak_inflight_jobs -lt $report.preview_peak_active_jobs `
+                -or $report.preview_peak_inflight_jobs -gt $report.preview_max_inflight_jobs `
+                -or $report.preview_mesh_jobs -ne ($report.geometry_total_products - 1) `
+                -or $report.preview_mesh_jobs_before_geometry_complete -le 0 `
+                -or $report.preview_mesh_jobs_before_geometry_complete -gt $report.preview_mesh_jobs `
+                -or $null -eq $report.preview_pipeline_wait_ms -or $report.preview_pipeline_wait_ms -lt 0 `
+                -or (!$serial -and $workers -gt 1 -and $report.preview_peak_active_jobs -le 1) `
+                -or $report.ready_ms -le 0) {
+              throw "Actual bounded preview concurrency verification failed: $mode"
+            }
+          }
+          foreach ($mode in @('cold', 'warm', 'serial', 'legacy')) {
+            $report = $gui.$mode
+            if ($null -eq $report.process_cpu_ms -or $report.process_cpu_ms -lt 0 `
+                -or $null -eq $report.total_ms -or $report.total_ms -le 0) {
+              throw "Missing process CPU/wall timing evidence: $mode"
+            }
           }
           $readyLimit = [Math]::Max(4.0 * [double]$gui.legacy.ready_ms, [double]$gui.legacy.ready_ms + 1500.0)
-          if (!$gui.scheduler_guard_passed -or $gui.cold.ready_ms -gt $readyLimit -or $gui.warm.ready_ms -gt $readyLimit) {
+          if (!$gui.scheduler_guard_passed -or $gui.cold.ready_ms -gt $readyLimit -or $gui.warm.ready_ms -gt $readyLimit `
+              -or $gui.serial.ready_ms -gt $readyLimit) {
             throw 'The same-run GUI scheduler regression guard did not pass.'
+          }
+          $parallelLimit = [Math]::Max(1.5 * [double]$gui.serial.ready_ms, [double]$gui.serial.ready_ms + 500.0)
+          if (!$gui.preview_concurrency_passed -or !$gui.parallel_guard_passed -or $gui.cold.ready_ms -gt $parallelLimit) {
+            throw 'The parallel/synchronous GUI timing regression guard did not pass.'
           }
           $expectedAssets = @(
             "mayo-$($env:RELEASE_TAG)-windows-x64-portable.zip",
@@ -311,6 +342,7 @@ jobs:
           本版将 STEP 首次打开的预览提前到逐件几何转换期间：读取文件后，已完成转换的零件即可显示，后续零件继续在后台转换；保留之前的无限面显示修复。
           STEP 文件解析与首个可显示零件仍需等待；无法安全拆分的结构保留完整转换路径，单个复杂零件的转换也不能被任意切开。实际改善幅度取决于模型。
           初显使用临时轻量网格；完整几何和文档就绪后，切换为用户设置的正常精度和完整属性。
+          首个零件显示后，默认启用受限的预览网格工作线程，让后续几何转换与网格计算重叠，并在有足够工作时并行处理多个零件；默认工作线程数按 CPU 自动选择，最多 4 个。
           再次打开相同模型可先显示持久化预览缓存，后台继续恢复完整的精确模型；加载完成后再启用测量和导出。
 
           下载 windows-x64-portable.zip，完整解压后运行 Start-Mayo.cmd。包内 TESTING-zh-CN.txt 提供加载、交互、取消和装配一致性的验证步骤。
@@ -320,6 +352,8 @@ jobs:
 
           自动验证：全部 $($regression.ctest_passed) 个 CTest、实际 GUI 冷/热缓存加载 512 实例装配、关闭渐进加载的对照、三种无限面 STEP 的显示模式截图与包围盒、显示前后 BREP 一致性，以及独立便携目录中的 STEP→BREP smoke test。
           首次打开的发布门槛同时要求：未命中预览缓存、实际首帧时间早于几何转换完成时间、首帧时完成转换的零件数少于总数；最终完成 512 个实例。再次打开检查缓存命中与实际预览首帧。
+          同一模型还在独立空缓存中以 MAYO_PREVIEW_WORKERS=0 执行同步预览对照，检查相同的首帧与最终实例条件。默认配置超过 1 个工作线程时，必须观测到真实网格计算重叠，且在途工作数量不超过预设上限。
+          并行就绪时间不超过 max(同步预览的 1.5 倍, 同步预览 + 500 ms)。报告同时记录进程 CPU 时间、实际总耗时、平均 CPU 核当量和并行/同步耗时比；较小样例不保证并行更快，CPU 利用率也不承诺固定数值。
           同次运行还检查宽松的调度回退上限：渐进就绪时间不超过 max(旧路径的 4 倍, 旧路径 + 1500 ms)。此检查拦截额外调度等待，不保证所有工业模型加载更快；各阶段计时见 progressive-gui/timing-summary.json。
           verification.zip 保留测试证据。Mesa 仅用于 CI 图形测试，便携包使用本机显卡驱动；可选 Assimp 插件未启用。
 

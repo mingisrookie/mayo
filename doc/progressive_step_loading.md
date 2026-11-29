@@ -13,8 +13,9 @@ blank geometry-conversion stage.
    before changing the source transfer bindings.
 2. Convert one distinct leaf product with `STEPControl_Reader::TransferEntity`.
    Report completed geometry immediately, make a deep copy, generate a temporary
-   lightweight display mesh, and enqueue its occurrences. Repeat for the remaining
-   products. Shared products are converted once.
+   lightweight display mesh, and enqueue its occurrences. After the first actual
+   frame, continue converting products while a bounded pool meshes previously
+   converted copies concurrently. Shared products are converted once.
 3. Complete the ordinary STEPCAF transfer using the same reader and transfer
    process. It reuses the converted product bindings and creates the final XDE
    labels, names, colors and other attributes. Final meshing uses the user's
@@ -46,6 +47,41 @@ coalesced redraws. Rotation and zoom remain available throughout loading.
 The camera initially fits available geometry. When final model bounds arrive it
 may refit once, provided the user has not navigated away from the initial camera.
 User camera changes are preserved.
+
+## CPU concurrency
+
+The STEP reader and its transfer process retain one owner. The reader's actor,
+unit context and product binder map are mutable; simultaneous `TransferEntity`
+calls on that same reader are not used. Parallel work consists of independent
+detached-product meshes overlapping subsequent STEP conversion and UI rendering.
+
+The pool starts after the first synchronous preview/frame. By default it uses
+up to four mesh workers while reserving one hardware thread for conversion/UI
+(one hardware thread selects serial mode). `MAYO_PREVIEW_WORKERS=0` selects the
+synchronous comparison path; values 1 through 8 explicitly configure background
+mesh workers. The number of queued, computing and publishing jobs together is
+bounded by the worker count, with a minimum capacity of one for serial mode. The
+reader can additionally own one incoming copy while waiting for admission.
+Copied BRep geometry is released as soon as its mesh-only snapshot is created.
+
+Each background product worker disables nested face-level meshing parallelism.
+The first product and synchronous comparison mode retain OCCT's face-level
+parallelism because no competing product mesh workers are active. Final
+full-root meshing retains its existing OCCT parallel setting and starts after
+the preview workers have drained. Mesh workers do not mutate `TaskProgress` or
+the XDE document; cancellation reaches OCCT through an independent predicate.
+Every exception, cancellation and import exit joins all workers and active
+submissions before releasing their callback captures or publishing the document.
+
+`preview_peak_active_jobs` counts overlapping computation, excluding queue waits
+and publication. `preview_peak_inflight_jobs` is checked against
+`preview_max_inflight_jobs`. `preview_mesh_jobs` excludes the initial synchronous
+product (63 pooled jobs for the 64-product fixture).
+`preview_mesh_jobs_before_geometry_complete` counts pooled jobs that start before
+all source geometry is converted. It does not by itself prove simultaneous CPU
+execution. `process_cpu_ms` is the process CPU-time delta over the loading-report
+interval; dividing it by `total_ms` gives average CPU cores used by the process
+during that interval. This includes conversion, mesh workers and UI work.
 
 ## Geometry and compatibility safeguards
 
@@ -93,7 +129,14 @@ The report also separates `conversion_preview_ms` and `first_frame_handoff_ms`
 from the existing cache, queue, transfer, meshing and presentation measurements.
 These costs can increase total loading time even while reducing blank-screen
 time; the release compares cold, warm and legacy loading in the same CI run and
-retains its scheduling regression limit.
+retains its scheduling regression limit. Mesh preparation time sums concurrent
+job durations and can exceed the corresponding wall time. The same Windows run
+also opens a fresh-cache copy with `MAYO_PREVIEW_WORKERS=0`, checks identical
+geometry/instance and first-frame guarantees, and records default/serial ready
+time and CPU-use ratios. The concurrency gate requires overlapping mesh jobs
+when more than one worker is configured, and bounds default ready time by
+`max(1.5 * serial ready, serial ready + 500 ms)` as well as the legacy-path guard.
+A particular model or machine is not promised a fixed speedup.
 
 Regression tests compare early geometry and the final document with an ordinary
 STEP import using noncommuting nested rotations/translations, repeated products,

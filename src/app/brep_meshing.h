@@ -7,6 +7,7 @@
 
 #include "../base/quantity.h"
 #include "../base/occ_brep_mesh_parameters.h"
+#include <functional>
 
 class TopoDS_Shape;
 class TDF_Label;
@@ -79,7 +80,8 @@ struct BRepMeshingUtils {
 
     static void compute(
         const TopoDS_Shape& shape, const OccBRepMeshParameters& parameters,
-        TaskProgress* progress = nullptr
+        TaskProgress* progress = nullptr,
+        const std::function<bool()>& isCanceled = {}
     );
 
     // Computes the mesh (triangulations) of the given shape
