@@ -5,6 +5,11 @@ The official reference is `fougue/mayo` tag `v0.10.0`, commit
 `f3edd21e77e1f597a65583e9af5beba06a0849ad`. A comparison with an earlier
 custom progressive release is a separate comparison.
 
+This document defines implementation and measurement boundaries. A published
+release is qualified by the CI run and evidence linked from that release, not
+by this protocol alone. Use actual complete reports to evaluate industrial-model
+performance, retaining the executable, environment and endpoint for each run.
+
 ## Comparisons and their scope
 
 | Comparison | What it establishes | What it does not establish |
@@ -19,9 +24,10 @@ with `-O3 -DNDEBUG`. The existing development build uses `-O0` and must not be
 used as a substitute for these Release builds. The official Windows and Linux
 packages inspected for this comparison contain Qt 5.15.18 and OCCT 7.9.3.
 
-No Windows timing has been obtained through the unavailable Windows agent.
-The user's existing Windows v5 report remains a one-sided observation until
-the official executable is run on that same machine.
+The source-build and Linux observer checks described here do not establish a
+same-machine Windows official-versus-custom timing result. A report from one
+Windows executable remains a one-sided observation until both executables are
+measured on that same machine with the same endpoints.
 
 ## Allocator control
 
@@ -121,12 +127,13 @@ unmodified upstream commit are recorded separately with the private benchmark
 evidence. It does not call `processEvents`, add waits, change threading, request
 extra redraws, alter mesh settings, activate selection or change import algorithms.
 
-The official observer uses one monotonic clock and corresponding application
-boundaries to the custom loader's existing reports. Enable it only through
+The official loading observer uses a monotonic import clock and corresponding
+application boundaries to the custom loader's existing reports. Enable it through
 `MAYO_BENCHMARK_REPORT`; set `MAYO_BENCHMARK_QUIT=1` for an automated fixture
-run or omit it to preserve the window for real interaction. Events are retained
-in memory and written as a small final report; logging overhead remains part of
-the documented measurement method.
+run or omit it to preserve the window for real interaction. Loading events are
+retained in memory and written as a small final report. The separate interaction
+trace described below writes JSONL during input and redraw; its monotonic clock
+has a different origin. Logging overhead remains part of the measurement method.
 
 | Event | Observation point | Meaning |
 | --- | --- | --- |
@@ -147,7 +154,9 @@ frame cannot be established, report it as unobserved.
 
 The hook files are `commands_file.cpp`, `gui_document.cpp`,
 `widget_model_tree.cpp`, `widget_occ_view.cpp`, the existing application-exit path
-and a small observer utility.
+and a small loading-observer utility. Interaction observation additionally hooks
+the existing `widget_occ_view_controller.cpp` input dispatch and registers the
+viewport from `widget_gui_document.cpp`; it uses a separate trace utility.
 The custom incremental mapping and tree population must be observed at their
 actual completion, rather than at the enqueue operation. Label results as
 **official source with timing observer**, never as an unmodified official
@@ -162,6 +171,88 @@ process-lifetime CPU/RSS samples provide a separately labelled shared boundary.
 Its final `wait4` counters include subsequent interaction and cleanup. Historical
 custom releases without `final_frame_ms` cannot supply that endpoint retroactively;
 retain their software-ready measurement without inventing a final-frame value.
+
+### Official input-to-frame observer
+
+The isolated official source also has a timing-only interaction observer. It
+has been compiled and exercised with a synthetic fixture and actual desktop
+mouse input on the Linux QOpenGLWidget backend. Input sequence, document,
+viewport, first subsequent explicit redraw and elapsed-time calculations were
+checked against the resulting trace. This establishes the observation path;
+it is not an industrial-model benchmark or a same-machine Windows comparison.
+The native QWidget loading smoke above does not by itself validate interaction
+latency on that backend.
+
+With `MAYO_BENCHMARK_REPORT` enabled, the default output is
+`<report-directory>/<report-basename>.interaction.jsonl`.
+`MAYO_BENCHMARK_INTERACTION_FILE` optionally overrides that path. The private
+observer does not depend on `MAYO_INTERACTION_TRACE_FILE`, which the shared
+wrapper clears for official runs. Without the benchmark-report opt-in, it does
+not create an interaction log. Omit `MAYO_BENCHMARK_QUIT` to keep the loaded
+application available for input.
+
+| Record or field | Boundary |
+| --- | --- |
+| `input_ms` | Inside the existing Qt input event filter immediately before input handling; operating-system delivery is excluded. |
+| `input_handled.latency_ms` | Input dispatch to the handler's return, including any original synchronous implicit OCCT camera rendering. |
+| `frame_rendered.latency_ms` | Input dispatch to the first subsequent existing visible widget redraw completion, including synchronous rendering and any Qt paint wait. |
+| `redraw_ms` | Duration of the existing explicit widget `Redraw()` call only; earlier implicit OCCT renders are not separate samples in this field. |
+| `redraw_index` | Per-view index of explicit widget redraws, not a census of all low-level OCCT render calls. |
+| `phase=ready` | The loading observer had completed its full-model state and frame checks when this input arrived. |
+
+The observer does not replace OCCT FrameStats or request a redraw. On
+QOpenGLWidget, frame completion follows the existing restoration of Qt GL state;
+later Qt composition and physical monitor presentation are outside the boundary.
+For a synchronous QWidget redraw, the frame record can precede the handler-return
+record. Associate records by `seq` and document, not by their line order.
+
+Every pending input receives its own latency to the first following widget
+frame. If several dispatched inputs share a frame, deduplicate copied
+`redraw_ms` values by `(document_id, redraw_index)`. Separately, a fast injected
+drag can produce fewer delivered Qt motion events than path points. That
+input compression does not demonstrate that multiple dispatched inputs shared
+one frame. Report actual delivered rotation events and unique matched frames.
+The recorded fixture interaction validated event/frame matching but did not
+exercise that multiple-inputs-to-one-frame case.
+
+Compare ready rotation samples using `event=frame_rendered`, `action=rotate`
+and `phase=ready`. P50 is the arithmetic median, averaging the middle two values
+for an even sample count. P95 is the nearest-rank value at sorted one-based
+position `ceil(0.95 * N)`. Missing or interrupted frames are not zero-duration
+samples. Keep unrelated paints separate from rotation-associated redraws.
+
+Use the same backend, viewport size, DPR, mesh/display settings and starting
+camera. Wait for loading and camera animation to finish. When using a default
+left-button CUA drag, set both applications to Mayo navigation style, then apply
+the same normalized path wholly inside the viewport and away from controls.
+Keep the path, trial order and pauses with the private evidence. Qt event
+timestamps, trace startup and import startup have different clock origins;
+do not subtract their absolute values from one another. Tool-return time and
+screenshot duration are not application input-to-frame latency.
+
+The current shared wrapper's `metadata.interaction_trace_enabled` describes its
+custom-build `--trace-interaction` option only. For the private official observer,
+use its patch manifest and actual JSONL `trace_started` header to establish
+whether interaction tracing was active. Keep tracing and output-storage
+conditions comparable across the measured executables.
+
+## STEP reader lifetime and transfer-stage accounting
+
+The progressive implementation destroys STEP readers after the synchronous
+`transferCompleted` callback returns and before final meshing. The target XDE
+document handle retains the completed geometry, placements and attributes;
+the parsed STEP graph and reader-only transfer data no longer need to overlap
+meshing. The callback is the last valid access to its `Reader&`. Other file
+formats retain their existing reader lifetime. This change does not alter the
+official observer's import algorithm.
+
+Reader destruction now falls inside the custom loading report's `transfer_ms`.
+An increase in that stage alone can therefore reflect earlier cleanup, not a
+slower geometry conversion. Per-product conversion timing and
+`final_document_transfer_ms` retain their previous boundaries, as do `ready_ms`,
+`final_frame_ms` and `full_frame_ready_ms`. Compare those complete endpoints and
+measured memory under identical settings. Releasing ownership does not guarantee
+that an allocator immediately returns freed pages to the operating system.
 
 ## Linux native GUI sampler
 
@@ -266,4 +357,4 @@ validation alone does not establish that the Windows CI run passed:
   keep Windows same-machine results explicitly pending.
 - Keep private real-model timings and captures separate from public synthetic
   fixture evidence. The synthetic CI performance gate cannot establish the
-  improvement of the user's 1.55 GB model.
+  improvement of another industrial model.

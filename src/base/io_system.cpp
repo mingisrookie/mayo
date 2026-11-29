@@ -193,6 +193,14 @@ void readFile(ImportTaskData& taskData, const System& ioSystem, const System::Ar
 void transfer(ImportTaskData& taskData, const System::ArgsImport& args)
 {
     ImportStageTimer timer(args, System::ImportStage::Transfer);
+    auto releaseStepReader = gsl::finally([&] {
+        // STEP parsing and transfer retain a large entity graph and transient
+        // binders. The XDE document owns the completed geometry/attributes, and
+        // transferCompleted() below is the last reader consumer. Release the
+        // whole reader before meshing, including on cancellation or failure.
+        if (taskData.fileFormat == Format_STEP)
+            taskData.reader.reset();
+    });
     if (!taskData.readSuccess)
         return;
 
@@ -223,7 +231,7 @@ void transfer(ImportTaskData& taskData, const System::ArgsImport& args)
 void postProcess(ImportTaskData& taskData, const System::ArgsImport& args)
 {
     ImportStageTimer timer(args, System::ImportStage::PostProcess);
-    if (!success(taskData))
+    if (!success(taskData) || TaskProgress::isAbortRequested(args.progress))
         return;
 
     if (!isEntityPostProcessRequired(taskData.fileFormat, args))
@@ -234,7 +242,7 @@ void postProcess(ImportTaskData& taskData, const System::ArgsImport& args)
     );
     const double subPortionSize = 100. / static_cast<double>(taskData.seqTransferredEntity.Size());
     for (const TDF_Label& labelEntity : taskData.seqTransferredEntity) {
-        if (progress.isAbortRequested())
+        if (progress.isAbortRequested() || TaskProgress::isAbortRequested(args.progress))
             return;
         TaskProgress subProgress(&progress, subPortionSize);
         auto result = noThrowExec(
@@ -249,7 +257,8 @@ void postProcess(ImportTaskData& taskData, const System::ArgsImport& args)
 void addModelTreeEntities(const ImportTaskData& taskData, const System::ArgsImport& args)
 {
     ImportStageTimer timer(args, System::ImportStage::Publish);
-    if (!success(taskData) || TaskProgress::isAbortRequested(taskData.progress))
+    if (!success(taskData) || TaskProgress::isAbortRequested(taskData.progress)
+            || TaskProgress::isAbortRequested(args.progress))
         return;
 
     if (args.publishEntities) {

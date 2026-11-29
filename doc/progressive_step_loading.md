@@ -5,10 +5,13 @@ conversion. The earlier progressive.2 path started publishing only after the
 complete STEP-to-XDE transfer, so its first frame could still follow a long
 blank geometry-conversion stage.
 
-The progressive.6 changes described here are implemented in the working source.
-Release qualification and large-model performance measurements are still in
-progress. The version-specific sections distinguish implementation behavior,
-regression coverage and measurement boundaries from published performance results.
+This document describes implementation behavior, regression coverage and
+measurement boundaries for progressive.6 and related releases. A published
+build's qualification is established by the CI run and evidence linked from
+that release; the [release workflow](../.github/workflows/release_windows_progressive.yml)
+defines its checks. Performance on an industrial model must be assessed from
+actual run reports under the stated settings. Source behavior and synthetic
+fixture coverage do not establish a speedup for another model or machine.
 
 ## Import sequence
 
@@ -27,7 +30,10 @@ regression coverage and measurement boundaries from published performance result
    products are converted once.
 3. Complete the ordinary STEPCAF transfer using the same reader and transfer
    process. It reuses the converted product bindings and creates the final XDE
-   labels, names, colors and other attributes. Final meshing uses the user's
+   labels, names, colors and other attributes. After the synchronous
+   `transferCompleted` callback returns, destroy the STEP reader before final
+   meshing. The target document retains the completed geometry and attributes.
+   Final meshing uses the user's
    existing full-root quality settings. Assemblies already previewed during
    conversion retain the complete-root mesher introduced in progressive.4. The
    final STEPCAF path also performs the ordinary edge-regularity encoding.
@@ -189,6 +195,36 @@ cache, removing that cache-only final snapshot pass. Final parameters still come
 from the complete root and the user's settings. Boundaryless infinite faces are
 excluded from meshing while their source geometry and independent edges remain.
 
+### Releasing the STEP reader before final meshing
+
+The STEP reader retains its parsed entity graph, transfer bindings and auxiliary
+maps after the geometry and attributes have reached the target XDE document.
+Keeping that reader until the entire import returns makes those temporary
+structures overlap the memory required by final meshing.
+
+For STEP imports, `IO::System` now destroys the complete reader after the
+synchronous `transferCompleted` callback returns and before entity postprocessing
+or final meshing begins. The callback remains the last valid access to the
+`Reader&`; it must not retain that reference. The progressive loader first joins
+its detached preview workers, then reads the external-dependency status and
+copies the final bounds during that callback. The retained target-document
+handle and its XDE labels continue to own the completed shapes, assembly
+placements, names, colors and other attributes. Resolved external-file shapes
+have already been transferred into that same document.
+
+The cleanup guard also releases the STEP reader when transfer is canceled or
+fails, including an exception from the completion callback. Other formats keep
+their existing reader lifetime. Releasing reader ownership reduces overlap with
+final meshing; it does not require an allocator to return freed pages to the
+operating system immediately. Memory results must still come from the actual
+process measurements.
+
+The transfer-stage timer ends after this cleanup, so the loading report's
+`transfer_ms` now includes reader destruction. A change in that field alone
+does not show that STEP conversion became slower. Per-product transfer timing,
+`final_document_transfer_ms` and the state/frame readiness endpoints retain
+their previous boundaries.
+
 ### Deferring repeated edge-regularity work
 
 The earlier per-product `TransferEntity` path called `BeginTransfer`, initialized
@@ -300,9 +336,12 @@ the synchronous preview callback, so it can include the initial mesh, queue
 backpressure or the first-frame acknowledgement. These are wall intervals, not
 CPU-time counters. The ordinary final transfer, including its edge-regularity
 pass and XDE attributes, is separately reported as `final_document_transfer_ms`.
-The full loading report's `transfer_ms` already includes the partial and final
-transfer paths; adding that field to the per-product or assembly durations would
-count work twice.
+The full loading report's `transfer_ms` includes the partial and final transfer
+paths, completion-callback work and destruction of the STEP reader before
+meshing. The product and final-document timing intervals end before that reader
+destruction. Adding the full-stage field to the per-product or assembly durations
+would count work twice; comparing only its value across reader-lifetime changes
+would also mix conversion time with cleanup moved into that stage.
 
 `observed_scope_ms` uses **last-named-progress-scope attribution**. An interval is
 assigned to the most recent named OCCT progress notification until a new name

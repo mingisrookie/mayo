@@ -141,6 +141,9 @@ public:
         Reader::TransferDiagnosticCallback transferDiagnostic;
 
         // Invoked after the complete geometry/attribute transfer and before meshing.
+        // The Reader reference is valid only for this callback; do not retain it.
+        // STEP readers are destroyed when the callback returns so their parsed
+        // entities and transient transfer data do not overlap final meshing.
         std::function<void(const NCollection_Sequence<TDF_Label>&, const Reader&)> transferCompleted;
 
         // Override publication of the model tree. A GUI importer can retain the labels and
