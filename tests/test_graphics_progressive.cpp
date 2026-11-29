@@ -14,9 +14,11 @@
 #include "../src/gui/gui_document.h"
 
 #include <AIS_ConnectedInteractive.hxx>
+#include <Aspect_Window.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRep_Builder.hxx>
+#include <Graphic3d_GraphicDriver.hxx>
 #include <Poly_Triangulation.hxx>
 
 #include <QtTest/QtTest>
@@ -26,6 +28,12 @@
 #include <vector>
 
 namespace Mayo {
+
+// Same platform-specific virtual native window used by ImageWriter. Merely
+// creating AIS objects without an active view does not exercise camera fitting.
+OccHandle<Aspect_Window> graphicsCreateVirtualWindow(
+    const OccHandle<Graphic3d_GraphicDriver>& driver, int width, int height);
+
 namespace {
 
 struct ProgressiveFixture {
@@ -50,6 +58,12 @@ struct ProgressiveFixture {
             result.push_back(object);
         });
         return result;
+    }
+
+    void activateView()
+    {
+        const auto view = guiDoc->v3dView();
+        view->SetWindow(graphicsCreateVirtualWindow(view->Viewer()->Driver(), 640, 480));
     }
 };
 
@@ -228,12 +242,15 @@ void TestGraphics::GuiDocument_progressiveCancelAndRestart_test()
 void TestGraphics::GuiDocument_progressiveCameraFitOnce_test()
 {
     ProgressiveFixture fixture;
+    fixture.activateView();
+    QVERIFY(fixture.guiDoc->v3dView()->View()->IsActive());
     Bnd_Box wholeModel;
     wholeModel.Add(gp_Pnt(0, 0, 0));
     wholeModel.Add(gp_Pnt(1000, 1000, 1000));
     fixture.guiDoc->setProgressiveViewBounds(wholeModel);
     fixture.guiDoc->addMeshPreview(makeTrianglePreview(1));
     fixture.guiDoc->processPendingMappings(1000., 1);
+    QVERIFY(fixture.guiDoc->v3dView()->View()->NumberOfDisplayedStructures() > 0);
     const auto camera = fixture.guiDoc->v3dView()->Camera();
     QVERIFY(camera->Scale() > 100.);
     const double userScale = camera->Scale() * 0.6;
@@ -250,6 +267,8 @@ void TestGraphics::GuiDocument_progressiveCameraFitOnce_test()
 void TestGraphics::GuiDocument_progressiveFinalBounds_test()
 {
     ProgressiveFixture fixture;
+    fixture.activateView();
+    QVERIFY(fixture.guiDoc->v3dView()->View()->IsActive());
     // The real controller supplies known bounds with each detached snapshot.
     // A synthetic AIS object without a native window need not have a computed
     // presentation bounding box before its first paint.
@@ -259,6 +278,7 @@ void TestGraphics::GuiDocument_progressiveFinalBounds_test()
     fixture.guiDoc->setProgressiveViewBounds(partialBounds);
     fixture.guiDoc->addMeshPreview(makeTrianglePreview(1));
     fixture.guiDoc->processPendingMappings(1000., 1);
+    QVERIFY(fixture.guiDoc->v3dView()->View()->NumberOfDisplayedStructures() > 0);
     const auto camera = fixture.guiDoc->v3dView()->Camera();
     const double partialScale = camera->Scale();
     QVERIFY(partialScale < 100.);
